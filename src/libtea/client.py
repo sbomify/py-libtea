@@ -206,7 +206,7 @@ class TeaClient:
             backoff_factor: Backoff multiplier (default 0.5).
             allow_private_ips: Accept localhost and private/internal IPs (default False): for
                 ``domain`` itself, its redirects, the endpoints it lists and artifact downloads.
-                Cloud metadata addresses are refused either way.
+                Link-local and known cloud metadata addresses are refused either way.
             cache_ttl: Optional response cache TTL in seconds.
 
         Returns:

@@ -44,8 +44,19 @@ _CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
 # RFC 6052: DNS64 answers with an address in here for a server that has only an IPv4 address, its last 32 bits.
 _NAT64_NETWORK = ipaddress.IPv6Network("64:ff9b::/96")
 
-# The one cloud metadata address (AWS, over IPv6) that is not link-local.
-_AWS_METADATA_IPV6 = ipaddress.IPv6Address("fd00:ec2::254")
+# Metadata and credential services of cloud providers on an address that is not link-local.
+_METADATA_IPS = frozenset(
+    ipaddress.ip_address(address)
+    for address in (
+        "fd00:ec2::254",  # AWS
+        "fd00:ec2::23",  # AWS, EKS Pod Identity
+        "fd20:ce::254",  # Google Cloud
+        "168.63.129.16",  # Azure, in a public range
+        "100.100.100.200",  # Alibaba Cloud
+        "192.0.0.192",  # Oracle Cloud
+        "fd00:42::42",  # Scaleway
+    )
+)
 
 _ALLOW_HINT = "; allow_private_ips=True (tea-cli: --allow-private-ips) permits it"
 
@@ -76,9 +87,10 @@ def _is_internal_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool
 
 
 def _is_metadata_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return True for the addresses of cloud metadata services, which no option makes reachable."""
+    """Return True for link-local addresses and known cloud metadata services, which no option makes reachable."""
     addr = _unwrap_ipv4(addr)
-    return addr.is_link_local or addr == _AWS_METADATA_IPV6
+    # packed: a zone id (fd00:ec2::254%eth0) would make the address compare unequal
+    return addr.is_link_local or ipaddress.ip_address(addr.packed) in _METADATA_IPS
 
 
 def _check_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, subject: str, *, allow_private_ips: bool) -> None:
@@ -127,8 +139,8 @@ def _validate_download_url(url: str, *, allow_private_ips: bool = False) -> None
     Args:
         url: URL to validate.
         allow_private_ips: When ``True``, accept localhost and private IPs, and leave a hostname's addresses
-            to the connection. Scheme, hostname-presence, blocked-hostname (cloud metadata, k8s) and
-            link-local validation is always enforced.
+            to the connection. Scheme, hostname-presence, blocked-hostname (cloud metadata, k8s),
+            link-local and metadata-address validation is always enforced.
     """
     try:
         parsed = urlparse(url)

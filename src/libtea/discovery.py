@@ -211,7 +211,7 @@ def fetch_well_known(
         port: Optional port number. Default ports (443 for https, 80 for http)
             are omitted from the URL.
         allow_private_ips: Accept a domain, or a redirect, on localhost or a private/internal
-            address (default False). Cloud metadata addresses are refused either way.
+            address (default False). Link-local and known cloud metadata addresses are refused either way.
 
     Returns:
         Parsed well-known document with endpoint list.

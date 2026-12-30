@@ -101,12 +101,29 @@ class TestSsrfProtection:
 
     @pytest.mark.parametrize(
         "host",
-        ["169.254.169.254", "[fe80::1]", "[::ffff:169.254.169.254]", "[64:ff9b::169.254.169.254]", "[fd00:ec2::254]"],
+        [
+            "169.254.169.254",
+            "[fe80::1]",
+            "[::ffff:169.254.169.254]",
+            "[64:ff9b::169.254.169.254]",
+            "[fd00:ec2::254]",
+            "[fd00:ec2::254%25eth0]",
+            "[fd00:ec2::23]",
+            "[fd20:ce::254]",
+            "168.63.129.16",
+            "100.100.100.200",
+            "192.0.0.192",
+            "[fd00:42::42]",
+        ],
     )
     def test_allow_private_ips_still_rejects_metadata_addresses(self, host):
         with pytest.raises(TeaValidationError, match="private/internal") as exc:
             _validate_download_url(f"http://{host}/latest/meta-data/", allow_private_ips=True)
         assert "permits it" not in str(exc.value)
+
+    def test_metadata_address_in_a_public_range_is_rejected_by_default(self):
+        with pytest.raises(TeaValidationError, match="private/internal"):
+            _validate_download_url("http://168.63.129.16/machine")
 
     @pytest.mark.parametrize("host", ["localhost", "10.0.0.1", "internal.example.com"])
     def test_refusal_names_the_option(self, host):

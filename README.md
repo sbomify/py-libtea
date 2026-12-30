@@ -661,7 +661,7 @@ Using a bearer token or `basic_auth` over plaintext HTTP raises `ValueError` imm
 
 ### From 26.11.3
 
-- A server found by discovery is now SSRF-checked like a download URL: a `.well-known/tea` host, a redirect from it or an endpoint it lists that is on localhost or a private/internal IP is refused unless you pass `allow_private_ips=True` (`tea-cli --allow-private-ips`). That option used to cover downloads only. A server given as `base_url` / `--base-url` is not checked. `fetch_well_known` has a new `allow_private_ips` argument, `False` by default. The option now accepts `localhost` as well, and no longer lets a link-local (cloud metadata) address through.
+- A server found by discovery is now SSRF-checked like a download URL: a `.well-known/tea` host, a redirect from it or an endpoint it lists that is on localhost or a private/internal IP is refused unless you pass `allow_private_ips=True` (`tea-cli --allow-private-ips`). That option used to cover downloads only. A server given as `base_url` / `--base-url` is not checked. `fetch_well_known` has a new `allow_private_ips` argument, `False` by default. The option now accepts `localhost` as well, and no longer lets a link-local address or a known cloud metadata address through.
 - `tea-cli download TEI` no longer overwrites a file that already exists: it skips it and exits with 1. Add `--force` in scripts that download into the same folder again.
 - `tea-cli` no longer sends `TEA_TOKEN` or `TEA_AUTH` to a server that only a TEI names. Add `--domain`, or set `TEA_TOKEN_DOMAIN`. `--token` and `--auth` work as before.
 - With `scheme="http"` (`--use-http`), credentials are not sent to a discovered endpoint on another host than the domain.
