@@ -1,4 +1,4 @@
-"""The module pytest collects for ``--tea-base-url``; see ``pytest_collection`` in :mod:`libtea.conformance.plugin`.
+"""The module that :mod:`libtea.conformance.plugin` has pytest collect for ``--tea-base-url``.
 
 It is separate from the plugin because collecting the plugin module itself registers its hooks a second time.
 """

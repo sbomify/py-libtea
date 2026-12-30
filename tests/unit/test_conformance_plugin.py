@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import http.server
+import os
+import shutil
 import subprocess
 import sys
 import threading
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
+import libtea
 from libtea.conformance._checks import ALL_CHECKS, CheckContext
 from libtea.conformance._types import CheckResult, CheckStatus
 from libtea.conformance.plugin import (
@@ -67,7 +71,7 @@ class TestPytestCollectionModifyitems:
         mock_config.getoption.return_value = None
         item = MagicMock(spec=pytest.Item)
         item.keywords = {"tea_conformance": True}
-        pytest_collection_modifyitems(mock_config, [item])
+        pytest_collection_modifyitems(MagicMock(), mock_config, [item])
         item.add_marker.assert_called_once()
         marker = item.add_marker.call_args[0][0]
         assert marker.kwargs.get("reason") == "--tea-base-url not provided"
@@ -77,7 +81,8 @@ class TestPytestCollectionModifyitems:
         mock_config.getoption.return_value = "https://tea.example.com"
         item = MagicMock(spec=pytest.Item)
         item.keywords = {"tea_conformance": True}
-        pytest_collection_modifyitems(mock_config, [item])
+        item.fixturenames = ["tea_check_fn"]
+        pytest_collection_modifyitems(MagicMock(), mock_config, [item])
         item.add_marker.assert_not_called()
 
     def test_skips_only_tea_items(self) -> None:
@@ -87,7 +92,7 @@ class TestPytestCollectionModifyitems:
         tea_item.keywords = {"tea_conformance": True}
         other_item = MagicMock(spec=pytest.Item)
         other_item.keywords = {}
-        pytest_collection_modifyitems(mock_config, [tea_item, other_item])
+        pytest_collection_modifyitems(MagicMock(), mock_config, [tea_item, other_item])
         tea_item.add_marker.assert_called_once()
         other_item.add_marker.assert_not_called()
 
@@ -174,8 +179,10 @@ class TestCollection:
     """The documented ``pytest --tea-base-url URL``, run as its own process."""
 
     @staticmethod
-    def _pytest(cwd, *args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run([sys.executable, "-m", "pytest", *args], cwd=cwd, capture_output=True, text=True)
+    def _pytest(cwd, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "pytest", *args], cwd=cwd, env=os.environ | env, capture_output=True, text=True
+        )
 
     def test_every_check_is_collected(self, tmp_path) -> None:
         result = self._pytest(tmp_path, "--collect-only", "-q", "--tea-base-url", "https://tea.example.com/v1")
@@ -188,6 +195,25 @@ class TestCollection:
         result = self._pytest(tmp_path, "--collect-only", "-q", "--tea-base-url", "https://tea.example.com/v1")
         assert "test_own.py::test_own" in result.stdout
         assert f"{len(ALL_CHECKS) + 1} tests collected" in result.stdout
+
+    @pytest.mark.parametrize("select", [(), ("-m", "tea_conformance")])
+    def test_collected_from_a_virtualenv_inside_the_project(self, tmp_path, select) -> None:
+        """pytest does not look into .venv, not even for a path in it that is given next to the project itself."""
+        (tmp_path / "test_own.py").write_text("def test_own():\n    pass\n")
+        site_packages = tmp_path / ".venv" / "lib" / "site-packages"
+        shutil.copytree(Path(libtea.__file__).parent, site_packages / "libtea")
+        url = "https://tea.example.com/v1"
+        result = self._pytest(
+            tmp_path, "--collect-only", "-q", "--tea-base-url", url, *select, PYTHONPATH=str(site_packages)
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.count(".venv/lib/site-packages/libtea/conformance/_suite.py::") == len(ALL_CHECKS)
+        assert ("test_own.py::test_own" in result.stdout) == (not select)
+
+    def test_not_added_twice_when_the_repository_imports_the_test(self, tmp_path) -> None:
+        (tmp_path / "test_tea.py").write_text("from libtea.conformance.plugin import test_tea_conformance\n")
+        result = self._pytest(tmp_path, "--collect-only", "-q", "--tea-base-url", "https://tea.example.com/v1")
+        assert f"{len(ALL_CHECKS)} tests collected" in result.stdout
 
     def test_nothing_is_added_without_the_option(self, tmp_path) -> None:
         (tmp_path / "test_own.py").write_text("def test_own():\n    pass\n")
