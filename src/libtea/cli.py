@@ -11,6 +11,7 @@ for authentication.
 import functools
 import json
 import logging
+import os
 import re
 import sys
 from collections.abc import Iterator
@@ -1063,9 +1064,9 @@ _COMPOUND_EXTS: tuple[str, ...] = tuple(
 
 
 def _deduplicate_filename(filename: str, seen: set[str]) -> str:
-    """Append a numeric suffix if filename already exists in seen set."""
-    if filename not in seen:
-        seen.add(filename)
+    """Append a numeric suffix if filename is already in ``seen``, which holds casefolded names."""
+    if filename.casefold() not in seen:
+        seen.add(filename.casefold())
         return filename
     # Preserve known compound extensions (e.g. ".cdx.json", ".spdx.json")
     base = filename
@@ -1085,8 +1086,8 @@ def _deduplicate_filename(filename: str, seen: set[str]) -> str:
             base, ext = filename, ""
     for counter in range(1, 10_001):
         candidate = f"{base}-{counter}{ext}" if ext else f"{base}-{counter}"
-        if candidate not in seen:
-            seen.add(candidate)
+        if candidate.casefold() not in seen:
+            seen.add(candidate.casefold())
             return candidate
     msg = f"Too many filename collisions (>10000) for '{filename}'"
     raise RuntimeError(msg)
@@ -1101,8 +1102,12 @@ def _download_from_tei(
     *,
     quiet: bool = False,
     dry_run: bool = False,
+    force: bool = False,
 ) -> bool:
     """Download all artifacts of a discovered TEI into dest_dir.
+
+    The server chooses the file names, so an existing file is skipped unless ``force`` is set, and a symlink
+    or anything else that is not a regular file always is.
 
     Returns True if all attempted downloads succeeded, False if any failed.
     """
@@ -1124,6 +1129,12 @@ def _download_from_tei(
                 dest_path = dest_dir / filename
                 checksums = list(fmt.checksums)
                 attempted += 1
+                if os.path.lexists(dest_path):
+                    regular = dest_path.is_file() and not dest_path.is_symlink()
+                    if not (force and regular):
+                        hint = " (use --force to overwrite)" if regular else " and is not a regular file"
+                        print(f"Skipped {filename}: already exists{hint}", file=sys.stderr)
+                        continue
                 if dry_run:
                     if not quiet:
                         print(f"Would download: {filename} → {dest_path}", file=sys.stderr)
@@ -1147,7 +1158,9 @@ def _download_from_tei(
                             max_download_bytes=max_download_bytes,
                         )
                     if not quiet:
-                        checksum_note = " (checksum OK)" if checksums else ""
+                        checksum_note = (
+                            " (checksum OK)" if checksums else " (not verified: the server lists no checksum)"
+                        )
                         print(f"Downloaded {filename}{checksum_note}", file=sys.stderr)
                     downloaded += 1
                 except TeaChecksumError as exc:
@@ -1160,7 +1173,7 @@ def _download_from_tei(
         if attempted == 0:
             _error("No downloadable artifact URLs found in the collection(s)")
         else:
-            _error(f"All {attempted} artifact download(s) failed")
+            _error(f"All {attempted} artifact download(s) failed or were skipped")
     return downloaded == attempted
 
 
@@ -1170,6 +1183,7 @@ def _download_from_tei(
 @click.option("--checksum", multiple=True, help="Checksum as ALG:VALUE (repeatable, URL mode only)")
 @click.option("--max-download-bytes", type=click.IntRange(min=1), default=None, help="Maximum download size in bytes")
 @click.option("-y", "--yes", is_flag=True, help="Skip confirmation prompt for TEI download into current directory")
+@click.option("--force", is_flag=True, help="Overwrite existing files that have an artifact's name (TEI mode only)")
 @click.option("-n", "--dry-run", is_flag=True, help="Show what would be downloaded without downloading (TEI mode only)")
 @click.option("-q", "--quiet", is_flag=True, help="Suppress progress output (errors still shown)")
 @shared_options
@@ -1179,6 +1193,7 @@ def download(
     checksum: tuple[str, ...],
     max_download_bytes: int | None,
     yes: bool,
+    force: bool,
     dry_run: bool,
     quiet: bool,
     base_url: str | None,
@@ -1199,7 +1214,8 @@ def download(
     TEI mode:   download <tei> [destination-directory]
 
     In TEI mode, if DESTINATION is omitted you will be prompted before downloading
-    into the current directory (use -y to skip the prompt).
+    into the current directory (use -y to skip the prompt). A file that already
+    exists is kept, and the command exits with 1, unless you use --force.
 
     \b
     Examples:
@@ -1220,7 +1236,8 @@ def download(
             cwd = Path.cwd()
             no_input = ctx.obj.get("no_input", False) if ctx.obj else False
             if not yes and not no_input and not dry_run:
-                click.confirm(f"Download artifacts into current directory ({cwd})?", abort=True)
+                overwriting = ", overwriting files that have the same name" if force else ""
+                click.confirm(f"Download artifacts into current directory ({cwd}){overwriting}?", abort=True)
             destination = "."
         try:
             with _tei_session(base_url, token, domain, timeout, use_http, port, auth, source, allow_private_ips) as (
@@ -1228,7 +1245,14 @@ def download(
                 discoveries,
             ):
                 all_ok = _download_from_tei(
-                    client, source, discoveries, Path(destination), max_download_bytes, quiet=quiet, dry_run=dry_run
+                    client,
+                    source,
+                    discoveries,
+                    Path(destination),
+                    max_download_bytes,
+                    quiet=quiet,
+                    dry_run=dry_run,
+                    force=force,
                 )
         except OSError as exc:
             _error(f"I/O error: {exc}")

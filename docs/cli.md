@@ -281,7 +281,7 @@ Download an artifact file with optional checksum verification, or every artifact
 
 ```
 tea-cli download URL DEST [--checksum ALG:VALUE]... [--max-download-bytes N]
-tea-cli download TEI [DEST_DIR] [--max-download-bytes N] [-y] [-n] [-q]
+tea-cli download TEI [DEST_DIR] [--max-download-bytes N] [--force] [-y] [-n] [-q]
 ```
 
 **Arguments:**
@@ -295,6 +295,8 @@ tea-cli download TEI [DEST_DIR] [--max-download-bytes N] [-y] [-n] [-q]
 
 On a TEA 1.x server, a format without a `url` is hosted by the server itself and is fetched through its download endpoint; the bearer token is sent only to the API server, never on a redirect.
 
+In TEI mode the server chooses the file names. A file that already exists in `DEST_DIR` is kept and reported as skipped, and the command exits with 1; `--force` overwrites it. A name that is a symbolic link is always skipped. In URL mode you name the file, so it is overwritten. Either way the file changes only once the download is complete and its checksums match. An artifact for which the server lists no checksum is saved and reported as not verified.
+
 **Options:**
 
 | Option | Description |
@@ -302,6 +304,7 @@ On a TEA 1.x server, a format without a `url` is hosted by the server itself and
 | `--checksum` *ALG:VALUE* | Checksum to verify, as `ALGORITHM:HEX_VALUE` (URL mode only). Can be specified multiple times. Supported algorithms: MD5, SHA-1, SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-384, SHA3-512, BLAKE2b-256, BLAKE2b-384, BLAKE2b-512. MD5 is accepted here because you supply the hash. |
 | `--max-download-bytes` *N* | Maximum download size in bytes. The download is aborted if the response exceeds this limit. |
 | `-y`, `--yes` | TEI mode: skip the confirmation prompt for downloading into the current directory. |
+| `--force` | TEI mode: overwrite existing files that have the name of an artifact. |
 | `-n`, `--dry-run` | TEI mode: show what would be downloaded without downloading. |
 | `-q`, `--quiet` | Suppress progress output (errors still shown). |
 

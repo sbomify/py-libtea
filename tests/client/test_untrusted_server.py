@@ -10,10 +10,8 @@ from unittest.mock import patch
 
 import pytest
 import responses
-from click.testing import CliRunner
 
 from libtea._http import TeaHttpClient
-from libtea.cli import app
 from libtea.client import TeaClient
 from libtea.discovery import fetch_well_known
 from libtea.exceptions import (
@@ -319,6 +317,11 @@ class TestPrivateServerOnPurpose:
         assert server.requests[0] == ("/.well-known/tea", f"{domain}:{server.server_port}")
 
     def test_cli_with_the_option(self, server):
+        pytest.importorskip("click", reason="click not installed (install libtea[cli])")
+        from click.testing import CliRunner
+
+        from libtea.cli import app
+
         args = ["discover", TEI, "-q", "--domain", "localhost", "--use-http", "--port", str(server.server_port)]
         refused = CliRunner().invoke(app, args)
         assert refused.exit_code == 1

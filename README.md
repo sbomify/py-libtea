@@ -507,6 +507,7 @@ tea-cli download "https://cdn.example.com/sbom.json" ./sbom.json \
     --domain trust.sbomify.com
 
 # Download every artifact of a TEI (formats without a url are fetched from the TEA 1.x server)
+# The server names the files: existing ones are skipped unless you add --force
 tea-cli download "tei://example.com/uuid/d4d9f54a-abcf-11ee-ac79-1a52914d44b1" ./sboms/
 ```
 
@@ -656,6 +657,7 @@ Using a bearer token or `basic_auth` over plaintext HTTP raises `ValueError` imm
 ### From 26.11.3
 
 - A server found by discovery is now SSRF-checked like a download URL: a `.well-known/tea` host, a redirect from it or an endpoint it lists that is on localhost or a private/internal IP is refused unless you pass `allow_private_ips=True` (`tea-cli --allow-private-ips`). That option used to cover downloads only. A server given as `base_url` / `--base-url` is not checked. `fetch_well_known` has a new `allow_private_ips` argument, `False` by default. The option now accepts `localhost` as well, and no longer lets a link-local (cloud metadata) address through.
+- `tea-cli download TEI` no longer overwrites a file that already exists: it skips it and exits with 1. Add `--force` in scripts that download into the same folder again.
 
 ### From 0.5.1
 
