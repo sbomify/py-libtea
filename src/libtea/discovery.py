@@ -11,14 +11,13 @@ import logging
 import re
 import warnings
 from dataclasses import dataclass
-from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import requests
 from pydantic import ValidationError
 from semver import Version as _SemVer
 
-from libtea._constants import USER_AGENT
+from libtea._http import _Session
 from libtea._security import _validate_download_url
 from libtea.exceptions import TeaDiscoveryError, TeaInsecureTransportWarning, TeaValidationError
 from libtea.models import TeaEndpoint, TeaWellKnown, TeiType
@@ -230,8 +229,6 @@ def fetch_well_known(
     else:
         url = f"{scheme}://{domain}:{resolved_port}/.well-known/tea"
 
-    kwargs: dict[str, Any] = {"timeout": timeout, "allow_redirects": False, "headers": {"user-agent": USER_AGENT}}
-
     logger.debug("Fetching well-known discovery document: %s", url)
     _max_discovery_redirects = 5
     current_url = url
@@ -240,9 +237,10 @@ def fetch_well_known(
         # (automatic redirects would allow intermediate hops to internal IPs).
         response = None
         redirects = 0
+        session = _Session()
         try:
             while True:
-                response = requests.get(current_url, stream=True, **kwargs)
+                response = session.get(current_url, stream=True, timeout=timeout, allow_redirects=False)
                 if 300 <= response.status_code < 400:
                     redirects += 1
                     if redirects > _max_discovery_redirects:
@@ -297,6 +295,7 @@ def fetch_well_known(
         finally:
             if response is not None:
                 response.close()
+            session.close()
     except requests.ConnectionError as exc:
         logger.warning("Discovery connection error for %s: %s", current_url, exc)
         raise TeaDiscoveryError(f"Failed to connect to {current_url}: {exc}") from exc

@@ -17,6 +17,8 @@ from urllib.parse import quote_plus, unquote, urljoin, urlparse, urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3 import BaseHTTPResponse
+from urllib3.connectionpool import ConnectionPool
 from urllib3.util.retry import Retry
 
 from libtea._constants import USER_AGENT
@@ -58,6 +60,39 @@ def _tea_error_type(raw: bytes) -> str | None:
     return error if isinstance(error, str) else None
 
 
+class _Session(requests.Session):
+    """A session that never reads the body of a redirect.
+
+    ``requests`` reads all of it to prepare the next request, even with ``allow_redirects=False`` and
+    ``stream=True``, which gets around every size limit. libtea follows the ``Location`` header itself.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.headers["user-agent"] = USER_AGENT
+
+    def get_redirect_target(self, resp: requests.Response) -> str | None:
+        return None
+
+
+class _Retry(Retry):
+    """Retries that hang up on the failed response, whose body urllib3 would otherwise read to its end."""
+
+    def increment(
+        self,
+        method: str | None = None,
+        url: str | None = None,
+        response: BaseHTTPResponse | None = None,
+        error: Exception | None = None,
+        _pool: ConnectionPool | None = None,
+        _stacktrace: TracebackType | None = None,
+    ) -> Self:
+        retries = super().increment(method, url, response, error, _pool, _stacktrace)
+        if response is not None:
+            response.close()
+        return retries
+
+
 def probe_endpoint(url: str, timeout: float = 5.0) -> None:
     """Probe a URL to verify the server is reachable.
 
@@ -73,14 +108,9 @@ def probe_endpoint(url: str, timeout: float = 5.0) -> None:
             HTTP 404/410, or redirects to a different path.
         TeaServerError: If the endpoint returns HTTP 5xx.
     """
-    kwargs: dict[str, Any] = {
-        "timeout": timeout,
-        "allow_redirects": False,
-        "headers": {"user-agent": USER_AGENT},
-    }
     try:
-        resp = requests.head(url, **kwargs)
-        resp.close()
+        with _Session() as session:
+            resp = session.head(url, timeout=timeout, allow_redirects=False)
     except requests.RequestException as exc:
         raise TeaConnectionError(str(exc)) from exc
     if 300 <= resp.status_code < 400:
@@ -163,8 +193,7 @@ class TeaHttpClient:
         self._base_url = parsed.geturl().rstrip("/")
         self._timeout = timeout
         self._max_response_bytes = 10 * 1024 * 1024  # 10 MB default cap for API responses
-        self._session = requests.Session()
-        self._session.headers["user-agent"] = USER_AGENT
+        self._session = _Session()
 
         # TEA 1.x: an API key goes only to POST /token, never to a resource endpoint (auth/readme.md).
         self._api_key = basic_auth if api_key_exchange else None
@@ -174,7 +203,7 @@ class TeaHttpClient:
         elif basic_auth and not api_key_exchange:
             self._session.auth = basic_auth
 
-        retry = Retry(
+        retry = _Retry(
             total=max_retries,
             backoff_factor=backoff_factor,
             status_forcelist=(500, 502, 503, 504),
@@ -375,9 +404,7 @@ class TeaHttpClient:
 
         dest.parent.mkdir(parents=True, exist_ok=True)
         try:
-            with requests.Session() as download_session:
-                download_session.headers["user-agent"] = USER_AGENT
-
+            with _Session() as download_session:
                 # Follow redirects manually with SSRF validation at each hop
                 current_url = url
                 session = self._session if authenticated else download_session
