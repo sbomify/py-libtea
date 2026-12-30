@@ -508,7 +508,10 @@ class TeaHttpClient:
                         for chunk in response.iter_content(chunk_size=_DOWNLOAD_CHUNK_SIZE):
                             downloaded += len(chunk)
                             if max_download_bytes is not None and downloaded > max_download_bytes:
-                                raise TeaValidationError(f"Download exceeds size limit of {max_download_bytes} bytes")
+                                raise TeaValidationError(
+                                    f"Download exceeds size limit of {max_download_bytes} bytes; raise it with "
+                                    "max_download_bytes (tea-cli: --max-download-bytes)"
+                                )
                             f.write(chunk)
                             for h in hashers.values():
                                 h.update(chunk)

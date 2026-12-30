@@ -80,6 +80,9 @@ _P = TypeVar("_P", bound=_PaginatedResponse[typing.Any])
 # minting endless distinct tokens cannot loop forever; make it a parameter if real catalogs get that big.
 _MAX_PAGES = 10_000
 
+#: Largest artifact download unless the caller gives another limit: the server decides how much it sends.
+DEFAULT_MAX_DOWNLOAD_BYTES = 1024**3
+
 
 def _resolve_spec_version(base_url: str, explicit: str | None) -> Version:
     """Resolve the TEA spec version: explicit argument, then a ``/v<semver>`` URL suffix, then the default."""
@@ -866,7 +869,7 @@ class TeaClient:
         dest: Path,
         *,
         verify_checksums: list[Checksum] | None = None,
-        max_download_bytes: int | None = None,
+        max_download_bytes: int | None = DEFAULT_MAX_DOWNLOAD_BYTES,
     ) -> Path:
         """Download an artifact file, optionally verifying checksums.
 
@@ -878,7 +881,7 @@ class TeaClient:
             dest: Local file path to write to. An existing file is replaced, but only by a complete
                 download whose checksums match; a failed one leaves it as it was.
             verify_checksums: Optional list of checksums to verify before the file is saved as ``dest``.
-            max_download_bytes: Optional maximum download size in bytes.
+            max_download_bytes: Maximum download size in bytes (default 1 GiB), or ``None`` for no limit.
 
         Returns:
             The destination path.
@@ -898,7 +901,7 @@ class TeaClient:
         media_type: str,
         version: int | None = None,
         verify_checksums: list[Checksum] | None = None,
-        max_download_bytes: int | None = None,
+        max_download_bytes: int | None = DEFAULT_MAX_DOWNLOAD_BYTES,
     ) -> Path:
         """Download artifact content hosted by the TEA server itself (a format without ``url``).
 
@@ -915,7 +918,7 @@ class TeaClient:
             media_type: Media type of the format to download.
             version: Artifact version number (starts at 1), or ``None`` for the latest.
             verify_checksums: Optional list of checksums to verify before the file is saved as ``dest``.
-            max_download_bytes: Optional maximum download size in bytes.
+            max_download_bytes: Maximum download size in bytes (default 1 GiB), or ``None`` for no limit.
 
         Returns:
             The destination path.

@@ -25,7 +25,7 @@ import click
 from click.core import ParameterSource
 from pydantic import BaseModel
 
-from libtea.client import TEA_SPEC_VERSION, TeaClient
+from libtea.client import DEFAULT_MAX_DOWNLOAD_BYTES, TEA_SPEC_VERSION, TeaClient
 from libtea.discovery import parse_tei
 from libtea.exceptions import TeaChecksumError, TeaDiscoveryError, TeaError
 from libtea.models import (
@@ -1135,7 +1135,7 @@ def _download_from_tei(
     tei: str,
     discoveries: list[DiscoveryInfo],
     dest_dir: Path,
-    max_download_bytes: int | None,
+    max_download_bytes: int,
     *,
     quiet: bool = False,
     dry_run: bool = False,
@@ -1218,7 +1218,13 @@ def _download_from_tei(
 @click.argument("source")
 @click.argument("destination", type=click.Path(), required=False, default=None)
 @click.option("--checksum", multiple=True, help="Checksum as ALG:VALUE (repeatable, URL mode only)")
-@click.option("--max-download-bytes", type=click.IntRange(min=1), default=None, help="Maximum download size in bytes")
+@click.option(
+    "--max-download-bytes",
+    type=click.IntRange(min=1),
+    default=DEFAULT_MAX_DOWNLOAD_BYTES,
+    show_default="1 GiB",
+    help="Maximum size of each downloaded file in bytes",
+)
 @click.option("-y", "--yes", is_flag=True, help="Skip confirmation prompt for TEI download into current directory")
 @click.option("--force", is_flag=True, help="Overwrite existing files that have an artifact's name (TEI mode only)")
 @click.option("-n", "--dry-run", is_flag=True, help="Show what would be downloaded without downloading (TEI mode only)")
@@ -1228,7 +1234,7 @@ def download(
     source: str,
     destination: str | None,
     checksum: tuple[str, ...],
-    max_download_bytes: int | None,
+    max_download_bytes: int,
     yes: bool,
     force: bool,
     dry_run: bool,

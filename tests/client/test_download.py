@@ -3,15 +3,15 @@ import hashlib
 import os
 import stat
 import threading
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
 import responses
 
 from libtea._http import TeaHttpClient
-from libtea.client import TeaClient
-from libtea.exceptions import TeaChecksumError, TeaError
+from libtea.client import DEFAULT_MAX_DOWNLOAD_BYTES, TeaClient
+from libtea.exceptions import TeaChecksumError, TeaError, TeaValidationError
 from libtea.models import Checksum, ChecksumAlgorithm
 from tests.spec_data import V1_BASE_URL
 
@@ -122,6 +122,20 @@ class TestDownloadArtifact:
         with pytest.raises(TeaChecksumError, match="SHA-256"):
             client.download_artifact(ARTIFACT_URL, dest, verify_checksums=checksums)
         assert not dest.exists()
+
+
+@responses.activate
+def test_default_size_limit(client, tmp_path):
+    """Without max_download_bytes the server does not decide how much of the disk it fills."""
+    responses.get(ARTIFACT_URL, body=ARTIFACT_CONTENT)
+    chunk = MagicMock()
+    chunk.__len__.return_value = DEFAULT_MAX_DOWNLOAD_BYTES + 1
+    with patch("requests.Response.iter_content", return_value=[chunk]):
+        with pytest.raises(TeaValidationError, match="1073741824 bytes; raise it with max_download_bytes"):
+            client.download_artifact(ARTIFACT_URL, tmp_path / "f")
+    assert os.listdir(tmp_path) == []
+    client.download_artifact(ARTIFACT_URL, tmp_path / "f", max_download_bytes=None)
+    assert (tmp_path / "f").read_bytes() == ARTIFACT_CONTENT
 
 
 class TestDestinationFile:

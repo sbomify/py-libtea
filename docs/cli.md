@@ -302,7 +302,7 @@ In TEI mode the server chooses the file names. A file that already exists in `DE
 | Option | Description |
 |--------|-------------|
 | `--checksum` *ALG:VALUE* | Checksum to verify, as `ALGORITHM:HEX_VALUE` (URL mode only). Can be specified multiple times. Supported algorithms: MD5, SHA-1, SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-384, SHA3-512, BLAKE2b-256, BLAKE2b-384, BLAKE2b-512. MD5 is accepted here because you supply the hash. |
-| `--max-download-bytes` *N* | Maximum download size in bytes. The download is aborted if the response exceeds this limit. |
+| `--max-download-bytes` *N* | Maximum size of each downloaded file in bytes (default: 1073741824, which is 1 GiB). The download is aborted if the response exceeds this limit. |
 | `-y`, `--yes` | TEI mode: skip the confirmation prompt for downloading into the current directory. |
 | `--force` | TEI mode: overwrite existing files that have the name of an artifact. |
 | `-n`, `--dry-run` | TEI mode: show what would be downloaded without downloading. |

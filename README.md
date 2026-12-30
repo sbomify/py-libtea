@@ -318,7 +318,7 @@ with TeaClient("https://tea.example.com/tea/v1.0.0") as client:
 
 Supported checksum algorithms: SHA-1, SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-384, SHA3-512, BLAKE2b-256, BLAKE2b-384, BLAKE2b-512, and MD5 on 0.4.0 servers (TEA 1.0.0 dropped MD5, so a 1.x response that carries it is rejected). BLAKE3 is recognized in the model but not verifiable (Python's `hashlib` has no BLAKE3 support — a clear error is raised).
 
-`download_artifact` uses a separate unauthenticated HTTP session so the bearer token is never leaked to third-party hosts (CDNs, Maven Central, etc.). `download_artifact_content` sends the token only on its first request, to the API base, and never on a redirect. Both write to a temporary file next to the destination, which gets its final name only when the download is complete and its checksums match. When a download fails, a file already there is left as it was.
+`download_artifact` uses a separate unauthenticated HTTP session so the bearer token is never leaked to third-party hosts (CDNs, Maven Central, etc.). `download_artifact_content` sends the token only on its first request, to the API base, and never on a redirect. Both write to a temporary file next to the destination, which gets its final name only when the download is complete and its checksums match. When a download fails, a file already there is left as it was. A download over 1 GiB is refused; `max_download_bytes` changes that limit, and `None` removes it.
 
 ### Common Lifecycle Enumeration (CLE)
 
@@ -665,6 +665,7 @@ Using a bearer token or `basic_auth` over plaintext HTTP raises `ValueError` imm
 - `tea-cli download TEI` no longer overwrites a file that already exists: it skips it and exits with 1. Add `--force` in scripts that download into the same folder again.
 - `tea-cli` no longer sends `TEA_TOKEN` or `TEA_AUTH` to a server that only a TEI names. Add `--domain`, or set `TEA_TOKEN_DOMAIN`. `--token` and `--auth` work as before.
 - With `scheme="http"` (`--use-http`), credentials are not sent to a discovered endpoint on another host than the domain.
+- `download_artifact`, `download_artifact_content` and `tea-cli download` stop at 1 GiB per file by default. Set `max_download_bytes` (`--max-download-bytes`) for larger ones; in Python, `None` means no limit.
 
 ### From 0.5.1
 
