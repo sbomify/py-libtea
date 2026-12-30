@@ -890,6 +890,8 @@ class TeaClient:
             TeaChecksumError: If checksum verification fails.
             TeaConnectionError: On network failure.
             TeaValidationError: If download exceeds max_download_bytes.
+            OSError: If ``dest`` cannot be written. If that left an existing file damaged, the message names the
+                file that holds the complete download.
         """
         return self._download(url, dest, verify_checksums, max_download_bytes)
 
@@ -928,6 +930,8 @@ class TeaClient:
             TeaRequestError: If the server has no format for ``media_type`` (``NO_ACCEPTABLE_FORMAT``).
             TeaChecksumError: If checksum verification fails.
             TeaConnectionError: On network failure.
+            OSError: If ``dest`` cannot be written. If that left an existing file damaged, the message names the
+                file that holds the complete download.
         """
         if self.is_legacy:
             raise TeaValidationError("Server-hosted artifact download requires a TEA 1.x server")

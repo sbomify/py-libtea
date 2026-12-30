@@ -259,6 +259,40 @@ class TestDestinationFile:
         assert dest.read_bytes() == ARTIFACT_CONTENT
         assert os.listdir(tmp_path) == ["sbom.json"]
 
+    @pytest.mark.parametrize("error", [OSError(errno.ENOSPC, "No space left on device"), KeyboardInterrupt()])
+    @responses.activate
+    def test_download_is_kept_when_it_cannot_be_copied(self, client, tmp_path, error):
+        """The copy has emptied the previous file by then, so the verified content must not be deleted too."""
+        responses.get(ARTIFACT_URL, body=ARTIFACT_CONTENT)
+        dest = tmp_path / "sbom.json"
+        dest.write_bytes(b"previous")
+
+        def copyfile(source, target):
+            open(target, "wb").close()
+            raise error
+
+        with (
+            patch("os.replace", side_effect=OSError(errno.EBUSY, "Device or resource busy")),
+            patch("shutil.copyfile", copyfile),
+            pytest.raises(type(error)) as raised,
+        ):
+            client.download_artifact(ARTIFACT_URL, dest)
+        (part,) = (path for path in tmp_path.iterdir() if path != dest)
+        assert part.read_bytes() == ARTIFACT_CONTENT
+        if isinstance(error, OSError):
+            assert raised.value.errno == errno.ENOSPC
+            assert str(part) in str(raised.value) and str(dest) in str(raised.value)
+
+    @responses.activate
+    def test_other_error_when_replacing_keeps_the_previous_file(self, client, tmp_path):
+        responses.get(ARTIFACT_URL, body=ARTIFACT_CONTENT)
+        dest = tmp_path / "sbom.json"
+        dest.write_bytes(b"previous")
+        with patch("os.replace", side_effect=OSError(errno.EIO, "I/O error")), pytest.raises(OSError, match="I/O"):
+            client.download_artifact(ARTIFACT_URL, dest)
+        assert dest.read_bytes() == b"previous"
+        assert os.listdir(tmp_path) == ["sbom.json"]
+
 
 @responses.activate
 def test_non_ascii_checksum_is_a_mismatch(client, tmp_path):

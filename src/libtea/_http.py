@@ -48,6 +48,8 @@ _ERROR_BODY_SNIPPET_BYTES = 200
 # A TEA error body may carry a long `message`; read enough to parse it so `error` is not lost to the snippet cut.
 _ERROR_BODY_PARSE_BYTES = 4096
 _DOWNLOAD_CHUNK_SIZE = 8192
+# What the system answers for a file that can be written but not replaced, such as one mounted on its own (EBUSY).
+_NOT_REPLACEABLE = frozenset({errno.EACCES, errno.EBUSY, errno.EPERM, errno.EROFS, errno.EXDEV})
 # RFC 6750 section 3: a Bearer challenge whose error attribute (quoted or not) is invalid_token.
 _INVALID_TOKEN_CHALLENGE = re.compile(r'\bBearer\b.*\berror\s*=\s*"?invalid_token\b', re.IGNORECASE)
 
@@ -143,6 +145,9 @@ def _replacing(dest: Path) -> Iterator[BinaryIO]:
 
     Otherwise this behaves like writing to ``dest``: a symlink is followed, an existing file keeps its permissions,
     a read-only one is refused, and what is not a regular file (``/dev/stdout``, a pipe) is written directly.
+
+    A file that can be written but not replaced is overwritten by a copy. If that breaks off, the file is damaged,
+    and the error names the temporary file, which is kept.
     """
     if dest.exists() and not dest.is_file():
         with open(dest, "wb") as f:
@@ -153,6 +158,7 @@ def _replacing(dest: Path) -> Iterator[BinaryIO]:
     if exists and not os.access(final, os.W_OK):
         raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(dest))
     part = final.with_name(f".tea-{secrets.token_hex(8)}.part")
+    keep = False
     try:
         with open(part, "xb") as f:
             if exists:
@@ -160,12 +166,19 @@ def _replacing(dest: Path) -> Iterator[BinaryIO]:
             yield f
         try:
             os.replace(part, final)
-        except OSError:
-            if not exists:
+            return
+        except OSError as exc:
+            if not exists or exc.errno not in _NOT_REPLACEABLE:
                 raise
-            shutil.copyfile(part, final)  # a file mounted on its own can be written but not replaced
+        keep = True  # copying empties the old file first: do not lose the new content as well
+        try:
+            shutil.copyfile(part, final)
+        except OSError as exc:
+            raise OSError(exc.errno, f"{exc.strerror}; the complete download is in {part}", str(dest)) from exc
+        keep = False
     finally:
-        part.unlink(missing_ok=True)
+        if not keep:
+            part.unlink(missing_ok=True)
 
 
 def probe_endpoint(url: str, timeout: float = 5.0, *, allow_private_ips: bool = False) -> None:
