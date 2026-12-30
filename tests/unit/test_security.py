@@ -99,7 +99,10 @@ class TestSsrfProtection:
         with pytest.raises(TeaValidationError, match="internal hosts"):
             _validate_download_url(url, allow_private_ips=True)
 
-    @pytest.mark.parametrize("host", ["169.254.169.254", "[fe80::1]", "[::ffff:169.254.169.254]", "[fd00:ec2::254]"])
+    @pytest.mark.parametrize(
+        "host",
+        ["169.254.169.254", "[fe80::1]", "[::ffff:169.254.169.254]", "[64:ff9b::169.254.169.254]", "[fd00:ec2::254]"],
+    )
     def test_allow_private_ips_still_rejects_metadata_addresses(self, host):
         with pytest.raises(TeaValidationError, match="private/internal") as exc:
             _validate_download_url(f"http://{host}/latest/meta-data/", allow_private_ips=True)
@@ -188,6 +191,28 @@ class TestIsInternalIp:
         import ipaddress
 
         assert not _is_internal_ip(ipaddress.IPv6Address("::ffff:8.8.8.8"))
+
+    @pytest.mark.parametrize(
+        "ipv4, internal", [("93.184.216.34", False), ("10.0.0.1", True), ("127.0.0.1", True), ("100.64.0.1", True)]
+    )
+    def test_nat64_is_judged_by_the_ipv4_address(self, ipv4, internal):
+        """DNS64 gives such an address to every IPv4-only server; the public ones must stay reachable."""
+        import ipaddress
+
+        addr = ipaddress.IPv6Address(f"64:ff9b::{ipv4}")
+        assert _is_internal_ip(addr) is internal
+        with patch("libtea._security.socket.getaddrinfo", return_value=[(10, 1, 6, "", (str(addr), 0, 0, 0))]):
+            if internal:
+                with pytest.raises(TeaValidationError, match="resolves to private/internal IP"):
+                    _validate_download_url("https://tea.example.com/file.xml")
+            else:
+                _validate_download_url("https://tea.example.com/file.xml")
+
+    def test_other_ipv6_ranges_near_nat64_stay_internal(self):
+        import ipaddress
+
+        assert _is_internal_ip(ipaddress.IPv6Address("64:ff9b:0:0:0:1:5db8:d822"))  # not in the /96
+        assert _is_internal_ip(ipaddress.IPv6Address("::93.184.216.34"))  # IPv4-compatible, deprecated
 
     def test_skips_unparseable_sockaddr(self):
         """Non-IP address entries in getaddrinfo results are silently skipped."""

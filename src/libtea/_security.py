@@ -41,20 +41,31 @@ _BLOCKED_HOSTNAMES = frozenset(
 # RFC 6598 CGNAT range — ipaddress.is_private misses this on Python 3.11+.
 _CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
 
+# RFC 6052: DNS64 answers with an address in here for a server that has only an IPv4 address, its last 32 bits.
+_NAT64_NETWORK = ipaddress.IPv6Network("64:ff9b::/96")
+
 # The one cloud metadata address (AWS, over IPv6) that is not link-local.
 _AWS_METADATA_IPV6 = ipaddress.IPv6Address("fd00:ec2::254")
 
 _ALLOW_HINT = "; allow_private_ips=True (tea-cli: --allow-private-ips) permits it"
 
 
+def _unwrap_ipv4(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Return the IPv4 address that an IPv4-mapped (::ffff:x.x.x.x) or NAT64 address leads to, else ``addr``.
+
+    The checks must see that one: Python calls both prefixes themselves private or reserved, public servers included.
+    """
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped:
+            return addr.ipv4_mapped
+        if addr in _NAT64_NETWORK:
+            return ipaddress.IPv4Address(addr.packed[-4:])
+    return addr
+
+
 def _is_internal_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """Return True if the IP address is non-global: private, loopback, link-local, reserved, unspecified, multicast, or CGNAT."""
-    # Unwrap IPv4-mapped IPv6 (::ffff:x.x.x.x) first so all checks below
-    # operate on the real IPv4 address.  Without this, Python 3.12+ considers
-    # the ::ffff:0:0/96 prefix itself "private", making public IPs like
-    # ::ffff:8.8.8.8 incorrectly fail the is_private check.
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
-        addr = addr.ipv4_mapped
+    addr = _unwrap_ipv4(addr)
     if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved:
         return True
     if addr.is_unspecified or addr.is_multicast:
@@ -66,8 +77,7 @@ def _is_internal_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool
 
 def _is_metadata_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """Return True for the addresses of cloud metadata services, which no option makes reachable."""
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
-        addr = addr.ipv4_mapped
+    addr = _unwrap_ipv4(addr)
     return addr.is_link_local or addr == _AWS_METADATA_IPV6
 
 
