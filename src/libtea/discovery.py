@@ -17,12 +17,20 @@ import requests
 from pydantic import ValidationError
 from semver import Version as _SemVer
 
-from libtea._http import _Session
+from libtea._http import _read_json, _Session
 from libtea._security import _validate_download_url
-from libtea.exceptions import TeaDiscoveryError, TeaInsecureTransportWarning, TeaValidationError
+from libtea.exceptions import (
+    TeaConnectionError,
+    TeaDiscoveryError,
+    TeaInsecureTransportWarning,
+    TeaValidationError,
+)
 from libtea.models import TeaEndpoint, TeaWellKnown, TeiType
 
 logger = logging.getLogger("libtea")
+
+# Thousands of endpoints fit; the host serving the document is only named by a TEI.
+_MAX_WELL_KNOWN_BYTES = 1024 * 1024
 
 _VALID_TEI_TYPES = frozenset(e.value for e in TeiType)
 
@@ -207,7 +215,7 @@ def fetch_well_known(
 
     Raises:
         TeaDiscoveryError: If the domain is invalid, unreachable, or returns
-            an invalid document.
+            an invalid document or one over 1 MiB.
     """
     if scheme not in ("http", "https"):
         raise TeaDiscoveryError(f"Invalid scheme: {scheme!r}. Must be 'http' or 'https'.")
@@ -289,9 +297,9 @@ def fetch_well_known(
                 raise TeaDiscoveryError(msg)
 
             try:
-                data = response.json()
-            except (ValueError, RecursionError) as exc:  # RecursionError: deep nesting
-                raise TeaDiscoveryError(f"Invalid JSON in .well-known/tea response from {domain}") from exc
+                data = _read_json(response, _MAX_WELL_KNOWN_BYTES)
+            except (TeaConnectionError, TeaValidationError) as exc:
+                raise TeaDiscoveryError(f"Cannot read .well-known/tea from {domain}: {exc}") from exc
         finally:
             if response is not None:
                 response.close()

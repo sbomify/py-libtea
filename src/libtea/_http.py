@@ -19,6 +19,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3 import BaseHTTPResponse
 from urllib3.connectionpool import ConnectionPool
+from urllib3.exceptions import HTTPError
 from urllib3.util.retry import Retry
 
 from libtea._constants import USER_AGENT
@@ -58,6 +59,32 @@ def _tea_error_type(raw: bytes) -> str | None:
         return None
     error = body.get("error") if isinstance(body, dict) else None
     return error if isinstance(error, str) else None
+
+
+def _read_json(response: requests.Response, limit: int) -> Any:
+    """Parse the JSON body of a streamed response, reading at most ``limit`` bytes of it.
+
+    Raises:
+        TeaConnectionError: If the connection breaks while reading.
+        TeaValidationError: If the body is larger than ``limit`` or not JSON.
+    """
+    content_length = response.headers.get("Content-Length")
+    if content_length and content_length.isdigit() and int(content_length) > limit:
+        raise TeaValidationError(f"Response too large: {content_length} bytes (limit {limit})")
+    # Read at most limit+1 bytes to detect oversized responses without
+    # loading an unbounded body into memory (stream=True defers the read).
+    # decode_content=True tells urllib3 to decompress gzip/deflate.
+    response.raw.decode_content = True
+    try:
+        body = response.raw.read(limit + 1)
+    except HTTPError as exc:  # requests translates urllib3's errors only for its own body readers
+        raise TeaConnectionError(f"Failed to read the response: {exc}") from exc
+    if len(body) > limit:
+        raise TeaValidationError(f"Response body exceeds limit: >{limit} bytes (limit {limit})")
+    try:
+        return json.loads(body)
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:  # RecursionError: deep nesting
+        raise TeaValidationError(f"Invalid JSON in response: {exc}") from exc
 
 
 class _Session(requests.Session):
@@ -270,7 +297,7 @@ class TeaHttpClient:
         try:
             logger.debug("HTTP %d %s (%.3fs)", response.status_code, response.url, response.elapsed.total_seconds())
             self._raise_for_status(response)
-            result = self._read_json(response)
+            result = _read_json(response, self._max_response_bytes)
 
             # Cache store (bounded: evict least-recently-stored entry when full)
             if cache_key is not None:
@@ -283,24 +310,6 @@ class TeaHttpClient:
             return result
         finally:
             response.close()
-
-    def _read_json(self, response: requests.Response) -> Any:
-        """Parse a JSON response body, reading at most ``_max_response_bytes``."""
-        content_length = response.headers.get("Content-Length")
-        if content_length and content_length.isdigit() and int(content_length) > self._max_response_bytes:
-            raise TeaValidationError(f"Response too large: {content_length} bytes (limit {self._max_response_bytes})")
-        # Read at most limit+1 bytes to detect oversized responses without
-        # loading an unbounded body into memory (stream=True defers the read).
-        # decode_content=True tells urllib3 to decompress gzip/deflate.
-        limit = self._max_response_bytes
-        response.raw.decode_content = True
-        body = response.raw.read(limit + 1)
-        if len(body) > limit:
-            raise TeaValidationError(f"Response body exceeds limit: >{limit} bytes (limit {limit})")
-        try:
-            return json.loads(body)
-        except (ValueError, UnicodeDecodeError, RecursionError) as exc:  # RecursionError: deep nesting
-            raise TeaValidationError(f"Invalid JSON in response: {exc}") from exc
 
     def _send(self, url: str, params: dict[str, Any] | None) -> requests.Response:
         """GET through the API session; with an API key, replace a token rejected as ``invalid_token`` once."""
@@ -343,7 +352,7 @@ class TeaHttpClient:
                 raise TeaConnectionError(str(exc)) from exc
             try:
                 self._raise_for_status(response)
-                body = self._read_json(response)
+                body = _read_json(response, self._max_response_bytes)
             finally:
                 response.close()
             access_token = body.get("access_token") if isinstance(body, dict) else None
