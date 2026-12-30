@@ -108,7 +108,7 @@ pytest --tea-base-url https://tea.example.com/v1 -v
 | `--tea-artifact-uuid` | Explicit artifact UUID |
 | `--tea-timeout` | Request timeout in seconds (default: 30) |
 
-When `--tea-base-url` is not provided, all conformance tests are automatically skipped.
+The checks are added to whatever else pytest collects; `-m tea_conformance` runs only the checks. Without `--tea-base-url` none are added.
 
 **Fixtures:**
 

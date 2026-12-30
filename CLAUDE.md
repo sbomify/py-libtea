@@ -59,6 +59,7 @@ conformance/         Conformance test suite (optional dependency: pytest)
   _runner.py         Orchestrates checks, collects results into ConformanceResult
   _types.py          CheckStatus (StrEnum), CheckResult (frozen dataclass), ConformanceResult
   plugin.py          pytest plugin — --tea-base-url options, parametrized test generation
+  _suite.py          Module the plugin has pytest collect, so that the bare `pytest --tea-base-url URL` runs the checks
 ```
 
 **Key design patterns:**

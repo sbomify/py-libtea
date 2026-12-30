@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import http.server
+import subprocess
+import sys
+import threading
 from unittest.mock import MagicMock
 
 import pytest
@@ -164,3 +168,42 @@ class TestTeaCheckContextFixtureLogic:
         assert ctx.product_release_uuid == "r-uuid"
         assert ctx.component_uuid == "c-uuid"
         assert ctx.artifact_uuid == "a-uuid"
+
+
+class TestCollection:
+    """The documented ``pytest --tea-base-url URL``, run as its own process."""
+
+    @staticmethod
+    def _pytest(cwd, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, "-m", "pytest", *args], cwd=cwd, capture_output=True, text=True)
+
+    def test_every_check_is_collected(self, tmp_path) -> None:
+        result = self._pytest(tmp_path, "--collect-only", "-q", "--tea-base-url", "https://tea.example.com/v1")
+        assert result.returncode == 0, result.stdout + result.stderr
+        for check in ALL_CHECKS:
+            assert f"::test_tea_conformance[{check.__name__}]" in result.stdout
+
+    def test_collected_next_to_the_tests_of_the_repository(self, tmp_path) -> None:
+        (tmp_path / "test_own.py").write_text("def test_own():\n    pass\n")
+        result = self._pytest(tmp_path, "--collect-only", "-q", "--tea-base-url", "https://tea.example.com/v1")
+        assert "test_own.py::test_own" in result.stdout
+        assert f"{len(ALL_CHECKS) + 1} tests collected" in result.stdout
+
+    def test_nothing_is_added_without_the_option(self, tmp_path) -> None:
+        (tmp_path / "test_own.py").write_text("def test_own():\n    pass\n")
+        result = self._pytest(tmp_path, "-q")
+        assert result.returncode == 0
+        assert "1 passed" in result.stdout
+
+    def test_failing_check_fails_the_run(self, tmp_path) -> None:
+        """A server that is no TEA server must not end in a green run."""
+        server = http.server.HTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)  # 501 to every GET
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/v1.0.0"
+            result = self._pytest(tmp_path, "-q", "--tea-base-url", url, "-k", "check_list_products")
+        finally:
+            server.shutdown()
+            server.server_close()
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "1 failed" in result.stdout

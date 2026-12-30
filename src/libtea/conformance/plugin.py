@@ -16,6 +16,7 @@ early-import coverage gap.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -73,6 +74,13 @@ def tea_check_context(request: pytest.FixtureRequest) -> CheckContext:
         component_release_uuid=request.config.getoption("--tea-component-release-uuid"),
         artifact_uuid=request.config.getoption("--tea-artifact-uuid"),
     )
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection(session: pytest.Session) -> None:
+    """Collect the checks: pytest loads this module for its hooks and does not look for tests in it."""
+    if session.config.getoption("--tea-base-url"):
+        session.config.args.append(str(Path(__file__).with_name("_suite.py")))
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
