@@ -350,6 +350,8 @@ client = TeaClient.from_well_known("tea.example.com", basic_auth=("key-id", "key
 client, results = TeaClient.from_tei("tei://example.com/uuid/d4d9f54a-abcf-11ee-ac79-1a52914d44b1", token="your-token")
 ```
 
+The credentials go to the endpoints that the domain lists in its `.well-known/tea`, and in `from_tei` the TEI names that domain. For a TEI from someone else, pass them only if you know the domain (`parse_tei(tei)[1]`).
+
 On a TEA 1.x server `basic_auth` is an API key. The client sends it only to `POST /token` (the `client_credentials` grant over HTTP Basic, as the TEA auth baseline requires) and presents the access token it gets as the bearer token. A token rejected with an `invalid_token` challenge is replaced, and the request retried, once. A TEA 0.4.0 server receives `basic_auth` as HTTP Basic auth on every request.
 
 ### Response caching
@@ -541,6 +543,9 @@ tea-cli conformance --base-url https://tea.example.com/v1 --json
 | `TEA_BASE_URL` | TEA server base URL (alternative to `--base-url`) |
 | `TEA_TOKEN` | Bearer token (alternative to `--token`) |
 | `TEA_AUTH` | `USER:PASSWORD` (alternative to `--auth`): an API key exchanged at `/token` on TEA 1.x, HTTP basic auth on 0.4.0 |
+| `TEA_TOKEN_DOMAIN` | Comma-separated domains that `TEA_TOKEN` and `TEA_AUTH` are for |
+
+`TEA_TOKEN` and `TEA_AUTH` go to the server of `--base-url` or `--domain`. For a server that only a TEI names they are left out, with a warning, unless `TEA_TOKEN_DOMAIN` lists the TEI's domain. When it is set, they go to no other server. See [Authentication](docs/cli.md#authentication).
 
 ### Shell completion
 
@@ -658,6 +663,8 @@ Using a bearer token or `basic_auth` over plaintext HTTP raises `ValueError` imm
 
 - A server found by discovery is now SSRF-checked like a download URL: a `.well-known/tea` host, a redirect from it or an endpoint it lists that is on localhost or a private/internal IP is refused unless you pass `allow_private_ips=True` (`tea-cli --allow-private-ips`). That option used to cover downloads only. A server given as `base_url` / `--base-url` is not checked. `fetch_well_known` has a new `allow_private_ips` argument, `False` by default. The option now accepts `localhost` as well, and no longer lets a link-local (cloud metadata) address through.
 - `tea-cli download TEI` no longer overwrites a file that already exists: it skips it and exits with 1. Add `--force` in scripts that download into the same folder again.
+- `tea-cli` no longer sends `TEA_TOKEN` or `TEA_AUTH` to a server that only a TEI names. Add `--domain`, or set `TEA_TOKEN_DOMAIN`. `--token` and `--auth` work as before.
+- With `scheme="http"` (`--use-http`), credentials are not sent to a discovered endpoint on another host than the domain.
 
 ### From 0.5.1
 

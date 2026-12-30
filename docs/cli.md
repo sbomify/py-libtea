@@ -368,6 +368,7 @@ See the [conformance docs](conformance.md) for the full check reference and pyte
 | `TEA_BASE_URL` | TEA server base URL. Equivalent to `--base-url`. |
 | `TEA_TOKEN` | Bearer token. Equivalent to `--token`. Preferred over the command-line flag to avoid exposing the token in shell history. |
 | `TEA_AUTH` | Basic auth credentials as `USER:PASSWORD`: an API key on TEA 1.x. Equivalent to `--auth`. |
+| `TEA_TOKEN_DOMAIN` | Comma-separated domains that `TEA_TOKEN` and `TEA_AUTH` are for, compared with the domain of the TEI, `--domain` or the host in `--base-url`. See [Authentication](#authentication). |
 | `NO_COLOR` | Disable colored output. Equivalent to `--no-color`. |
 
 ## Authentication
@@ -375,6 +376,19 @@ See the [conformance docs](conformance.md) for the full check reference and pyte
 `tea-cli` supports two authentication methods, which are mutually exclusive:
 
 **Bearer token** (most common): Pass via `--token` or `TEA_TOKEN`. Requires HTTPS. The token is never sent to artifact download URLs (CDNs) — only to the TEA API server.
+
+**Credentials from the environment** go only to a server that you named with `--base-url`, `TEA_BASE_URL` or `--domain`. A TEI may come from anyone, so for a server that only the TEI names, `TEA_TOKEN` and `TEA_AUTH` are left out and a warning says so. To send them there, add `--domain` with the TEI's domain, or set `TEA_TOKEN_DOMAIN` once:
+
+```bash
+export TEA_TOKEN="your-bearer-token"
+export TEA_TOKEN_DOMAIN="example.com"
+tea-cli inspect "tei://example.com/uuid/d4d9f54a-abcf-11ee-ac79-1a52914d44b1"  # with the token
+tea-cli inspect "tei://vendor.example.net/uuid/d4d9f54a-abcf-11ee-ac79-1a52914d44b1"  # without it
+```
+
+When `TEA_TOKEN_DOMAIN` is set, it applies to `--base-url` and `--domain` too. `--token` and `--auth` on the command line are always sent.
+
+With `--use-http`, no credentials are sent to an endpoint on another host than the domain, because the list of endpoints arrives over plaintext HTTP.
 
 **API key / HTTP basic auth:** Pass via `--auth USER:PASSWORD` or `TEA_AUTH`. Requires HTTPS. On a TEA 1.x server the pair is an API key (`KEY-ID:SECRET`): it is sent only to `POST /token`, and the access token it yields is sent to every other endpoint. A TEA 0.4.0 server receives it as HTTP basic auth on every request.
 

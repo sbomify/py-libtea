@@ -187,8 +187,10 @@ class TeaClient:
 
         Args:
             domain: Domain name to resolve (e.g. ``tea.example.com``).
-            token: Optional bearer token.
-            basic_auth: Optional ``(username, password)`` tuple.
+            token: Optional bearer token. It is sent to the endpoints that ``domain`` lists, on any host.
+                With ``scheme="http"`` only to those on ``domain`` itself, as anyone on the network path
+                can change that list.
+            basic_auth: Optional ``(username, password)`` tuple, sent under the same conditions as ``token``.
             timeout: Request timeout in seconds (default 30).
             version: TEA spec SemVer to match against. The default (``None``) negotiates
                 the highest of :data:`SUPPORTED_SPEC_VERSIONS` the server advertises:
@@ -257,7 +259,8 @@ class TeaClient:
             tei: TEI to resolve, sent verbatim to TEA 1.x endpoints.
             domain: Resolve this domain's ``.well-known/tea`` instead of the TEI's (for example a test host).
             token, basic_auth, timeout, scheme, port, max_retries, backoff_factor, allow_private_ips, cache_ttl:
-                As for :meth:`from_well_known`.
+                As for :meth:`from_well_known`. Without ``domain`` the TEI decides which server gets the
+                credentials, so pass them only for a TEI whose domain you know.
 
         Returns:
             The client of the endpoint that resolved the TEI, and its discovery results.
@@ -351,6 +354,11 @@ class TeaClient:
                 continue
             try:
                 _validate_download_url(base_url, allow_private_ips=allow_private_ips)
+                if scheme == "http" and (token or basic_auth) and urlsplit(base_url).hostname != domain.lower():
+                    # Anyone on the network path can put a host of theirs into a plaintext document.
+                    raise ValueError(
+                        f"credentials are not sent to an endpoint outside {domain} that was found over plaintext HTTP"
+                    )
                 if tei is None:
                     probe_endpoint(base_url, timeout=min(timeout, 5.0), allow_private_ips=allow_private_ips)
                 client = cls(
@@ -366,7 +374,7 @@ class TeaClient:
                 )
                 client._http.check_addresses(allow_private_ips=allow_private_ips)
             except (TeaConnectionError, TeaServerError, TeaValidationError, ValueError) as exc:
-                # TeaValidationError: a private address; ValueError: credentials over http
+                # TeaValidationError: a private address; ValueError: credentials over or after http
                 logger.warning("Endpoint %s unusable, trying next: %s", base_url, exc)
                 errors.append((base_url, exc))
                 continue

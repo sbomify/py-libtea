@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+from unittest.mock import patch
 
 import pytest
 import responses
@@ -138,3 +139,92 @@ class TestDownloadKeepsExistingFiles:
         result = runner.invoke(app, ["download", "https://cdn.example.com/x", str(dest), "--base-url", SERVER])
         assert result.exit_code == 0, result.stderr
         assert dest.read_text() == "new"
+
+
+class TestEnvironmentCredentials:
+    """TEA_TOKEN and TEA_AUTH are set for all commands, so a TEI must not decide which server gets them."""
+
+    DISCOVER = ["discover", TEI]
+
+    @pytest.fixture(autouse=True)
+    def _server(self, monkeypatch):
+        monkeypatch.setenv("TEA_TOKEN", "env-token")
+        with responses.mock:
+            add_server("sbom.json")
+            yield
+
+    @staticmethod
+    def sent() -> set[str | None]:
+        """The Authorization headers of all API requests."""
+        return {c.request.headers.get("Authorization") for c in responses.calls if "/v1.0.0" in c.request.url}
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            ["discover", TEI],
+            ["inspect", TEI],
+            ["download", TEI, "."],
+            ["get-collection", UUID, "--tei", TEI],
+            ["--tei", TEI, "get-collection", UUID],
+        ],
+    )
+    def test_withheld_from_a_server_only_the_tei_names(self, tmp_path, monkeypatch, command):
+        monkeypatch.chdir(tmp_path)
+        result = runner.invoke(app, command)
+        assert self.sent() == {None}
+        assert "Warning: TEA_TOKEN is not sent to vendor.example.com" in result.stderr
+        assert "--domain vendor.example.com" in result.stderr
+        assert "env-token" not in result.output
+
+    def test_basic_auth_is_withheld_too(self, monkeypatch):
+        monkeypatch.delenv("TEA_TOKEN")
+        monkeypatch.setenv("TEA_AUTH", "key:secret")
+        result = runner.invoke(app, self.DISCOVER)
+        assert result.exit_code == 0, result.stderr
+        assert "Warning: TEA_AUTH is not sent to vendor.example.com" in result.stderr
+        assert self.sent() == {None}
+
+    @pytest.mark.parametrize("server", [["--domain", "vendor.example.com"], ["--base-url", f"{SERVER}/v1.0.0"]])
+    def test_sent_to_a_server_the_user_names(self, server):
+        result = runner.invoke(app, [*self.DISCOVER, *server])
+        assert result.exit_code == 0, result.stderr
+        assert self.sent() == {"Bearer env-token"}
+        assert "Warning" not in result.stderr
+
+    def test_sent_to_the_base_url_from_the_environment(self, monkeypatch):
+        monkeypatch.setenv("TEA_BASE_URL", f"{SERVER}/v1.0.0")
+        runner.invoke(app, self.DISCOVER)
+        assert self.sent() == {"Bearer env-token"}
+
+    def test_command_line_token_is_sent(self):
+        result = runner.invoke(app, [*self.DISCOVER, "--token", "typed"])
+        assert self.sent() == {"Bearer typed"}
+        assert "Warning" not in result.stderr
+
+    def test_domain_list_covers_a_tei(self, monkeypatch):
+        monkeypatch.setenv("TEA_TOKEN_DOMAIN", "own.example.com, Vendor.example.com")
+        result = runner.invoke(app, self.DISCOVER)
+        assert self.sent() == {"Bearer env-token"}
+        assert "Warning" not in result.stderr
+
+    @pytest.mark.parametrize(
+        "server, host",
+        [
+            ([], "vendor.example.com"),
+            (["--domain", "vendor.example.com"], "vendor.example.com"),
+            (["--base-url", f"{SERVER}/v1.0.0"], "tea.vendor.example.com"),
+        ],
+    )
+    def test_domain_list_excludes_every_other_server(self, monkeypatch, server, host):
+        monkeypatch.setenv("TEA_TOKEN_DOMAIN", "own.example.com")
+        result = runner.invoke(app, [*self.DISCOVER, *server])
+        assert self.sent() == {None}
+        assert f"Warning: TEA_TOKEN is not sent to {host}: it is not in TEA_TOKEN_DOMAIN" in result.stderr
+
+    @pytest.mark.parametrize("listed, expected", [("tea.vendor.example.com", "env-token"), ("own.example.com", None)])
+    def test_conformance(self, monkeypatch, listed, expected):
+        monkeypatch.setenv("TEA_TOKEN_DOMAIN", listed)
+        with patch("libtea.conformance.run_conformance", side_effect=ValueError("stop")) as run:
+            result = runner.invoke(app, ["conformance", "--base-url", f"{SERVER}/v1.0.0"])
+        assert run.call_args.kwargs["token"] == expected
+        assert ("Warning" in result.stderr) == (expected is None)

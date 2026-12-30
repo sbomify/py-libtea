@@ -22,6 +22,7 @@ from typing import Any, NoReturn, cast
 from urllib.parse import urlparse
 
 import click
+from click.core import ParameterSource
 from pydantic import BaseModel
 
 from libtea.client import TEA_SPEC_VERSION, TeaClient
@@ -185,6 +186,34 @@ def _parse_basic_auth(auth: str | None) -> tuple[str, str] | None:
     return (user, password)
 
 
+def _scope_env_credentials(
+    token: str | None, auth: str | None, host: str | None, *, named: bool
+) -> tuple[str | None, str | None]:
+    """Drop a ``token`` or ``auth`` that comes from the environment and is not meant for ``host``.
+
+    TEA_TOKEN and TEA_AUTH apply to every command, while a TEI may come from anyone and names its own server.
+    So they go only to a server the user named (``named``: --base-url or --domain) or, when TEA_TOKEN_DOMAIN
+    is set, only to the hosts it lists. Credentials given on the command line are for this command: they stay.
+    """
+    host = (host or "").lower()
+    listed = [d.strip().lower() for d in os.environ.get("TEA_TOKEN_DOMAIN", "").split(",") if d.strip()]
+    ctx = click.get_current_context(silent=True)
+    if ctx is None or (host in listed if listed else named):
+        return token, auth
+    if listed:
+        reason = "it is not in TEA_TOKEN_DOMAIN"
+    else:
+        reason = f"only the TEI names that server. To send it, add --domain {host} or set TEA_TOKEN_DOMAIN={host}"
+    kept = []
+    for param, variable, value in (("token", "TEA_TOKEN", token), ("auth", "TEA_AUTH", auth)):
+        if value and ctx.get_parameter_source(param) is ParameterSource.ENVIRONMENT:
+            if host:  # without one there is nothing to connect to, which is reported as an error later
+                print(f"Warning: {variable} is not sent to {host}: {reason}", file=sys.stderr)
+            value = None
+        kept.append(value)
+    return kept[0], kept[1]
+
+
 def _domain_from_tei(tei: str | None) -> str | None:
     """Extract the domain component from a TEI (``tei://`` URI or legacy URN form) for auto-discovery.
 
@@ -223,12 +252,15 @@ def _build_client(
             tei = ctx.obj.get("tei_urn")
     if base_url and domain:
         _error("Cannot use both --base-url and --domain")
-    if not base_url and not domain:
+    named = bool(base_url or domain)
+    if not named:
         domain = _domain_from_tei(tei)
     if not base_url and not domain:
         _error("Must specify either --base-url or --domain (or provide a TEI to auto-discover)")
-    basic_auth = _parse_basic_auth(auth)
     try:
+        host = urlparse(base_url).hostname if base_url else domain
+        token, auth = _scope_env_credentials(token, auth, host, named=named)
+        basic_auth = _parse_basic_auth(auth)
         if base_url:
             return TeaClient(
                 base_url=base_url,
@@ -300,6 +332,7 @@ def _tei_session(
         ) as client:
             yield client, client.discover(tei)
         return
+    token, auth = _scope_env_credentials(token, auth, domain or _domain_from_tei(tei), named=bool(domain))
     try:
         client, results = TeaClient.from_tei(
             tei,
@@ -417,6 +450,10 @@ Environment variables:
   TEA_BASE_URL   TEA server base URL
   TEA_TOKEN      Bearer token for authentication
   TEA_AUTH       Basic auth as USER:PASSWORD (an API key on TEA 1.x)
+  TEA_TOKEN_DOMAIN
+                 Comma-separated domains that TEA_TOKEN and TEA_AUTH are for.
+                 Without it they are sent to the server of --base-url or
+                 --domain, not to one that only a TEI names.
 
 \b
 Exit codes:
@@ -1439,11 +1476,12 @@ def conformance(
     verbose = verbose or ctx.obj.get("verbose", False)
     debug = debug or ctx.obj.get("debug", False)
     _configure_logging(verbose=verbose, debug=debug)
-    basic_auth = _parse_basic_auth(auth)
 
     from libtea.conformance import run_conformance
 
     try:
+        token, auth = _scope_env_credentials(token, auth, urlparse(base_url).hostname, named=True)
+        basic_auth = _parse_basic_auth(auth)
         result = run_conformance(
             base_url,
             tei=tei,

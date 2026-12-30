@@ -354,6 +354,35 @@ class TestPrivateServerOnPurpose:
         assert fetch_well_known("tea.example.com", scheme="http", allow_private_ips=True).endpoints
 
 
+class TestCredentialsAfterPlaintextDiscovery:
+    """Anyone on the network path can edit a .well-known document fetched over HTTP, but not get a certificate."""
+
+    @pytest.mark.parametrize("credentials", [{"token": "secret"}, {"basic_auth": ("key", "secret")}])
+    @responses.activate
+    def test_not_sent_to_another_host(self, credentials):
+        document = json.loads(well_known("https://attacker.example.com", "https://tea.example.com/api")[2])
+        responses.get("http://tea.example.com/.well-known/tea", json=document)
+        responses.head("https://tea.example.com/api/v1.0.0")
+        with TeaClient.from_well_known("tea.example.com", scheme="http", **credentials) as client:
+            assert client._http._base_url == "https://tea.example.com/api/v1.0.0"
+        assert not any("attacker" in call.request.url for call in responses.calls)
+
+    @responses.activate
+    def test_error_says_why(self):
+        responses.get("http://tea.example.com/.well-known/tea", json=json.loads(well_known("https://a.example.com")[2]))
+        with pytest.raises(TeaDiscoveryError, match="credentials are not sent to an endpoint outside tea.example.com"):
+            TeaClient.from_tei(TEI, scheme="http", token="secret")
+
+    @pytest.mark.parametrize("scheme, credentials", [("http", {}), ("https", {"token": "secret"})])
+    @responses.activate
+    def test_other_uses_reach_another_host(self, scheme, credentials):
+        document = json.loads(well_known("https://api.example.com")[2])
+        responses.get(f"{scheme}://tea.example.com/.well-known/tea", json=document)
+        responses.head("https://api.example.com/v1.0.0")
+        with TeaClient.from_well_known("tea.example.com", scheme=scheme, **credentials) as client:
+            assert client._http._base_url == "https://api.example.com/v1.0.0"
+
+
 def test_name_that_no_longer_resolves_is_a_connection_error():
     with TeaHttpClient("https://gone.invalid", max_retries=0) as client:
         client.check_addresses(allow_private_ips=False)
