@@ -15,10 +15,10 @@ jobs:
       contents: read
       attestations: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Generate and Upload SBOM
-        uses: sbomify/sbomify-action@master
+        uses: sbomify/sbomify-action@c299cf552cb5744bad81e2a3caa55757d78d5ddd # v26.11.0
         env:
           OIDC_AUDIENCE: stage.sbomify.com
           API_BASE_URL: 'https://stage.sbomify.com'
@@ -44,10 +44,10 @@ jobs:
       contents: read
       attestations: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Generate and Upload SBOM
-        uses: sbomify/sbomify-action@master
+        uses: sbomify/sbomify-action@c299cf552cb5744bad81e2a3caa55757d78d5ddd # v26.11.0
         env:
           OIDC_AUDIENCE: sbomify.com
           COMPONENT_ID: 'Xt5ZkVk3DSST'

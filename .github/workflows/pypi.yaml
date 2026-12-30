@@ -22,7 +22,7 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
 
       - name: Generate SBOM (PEP 770)
-        uses: sbomify/sbomify-action@master
+        uses: sbomify/sbomify-action@c299cf552cb5744bad81e2a3caa55757d78d5ddd # v26.11.0
         env:
           OIDC_AUDIENCE: stage.sbomify.com
           API_BASE_URL: 'https://stage.sbomify.com'
@@ -68,7 +68,7 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
 
       - name: Generate SBOM (PEP 770)
-        uses: sbomify/sbomify-action@master
+        uses: sbomify/sbomify-action@c299cf552cb5744bad81e2a3caa55757d78d5ddd # v26.11.0
         env:
           OIDC_AUDIENCE: sbomify.com
           COMPONENT_ID: 'Xt5ZkVk3DSST'
