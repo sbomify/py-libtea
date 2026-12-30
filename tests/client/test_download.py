@@ -259,6 +259,41 @@ class TestDestinationFile:
         assert dest.read_bytes() == ARTIFACT_CONTENT
         assert os.listdir(tmp_path) == ["sbom.json"]
 
+    @pytest.mark.parametrize("checksums", [[SHA256], [WRONG]], ids=["verified", "checksum"])
+    @responses.activate
+    def test_writable_file_in_a_read_only_folder(self, client, tmp_path, monkeypatch, checksums):
+        responses.get(ARTIFACT_URL, body=ARTIFACT_CONTENT)
+        monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+        folder = tmp_path / "folder"
+        folder.mkdir()
+        dest = folder / "sbom.json"
+        dest.write_bytes(b"previous")
+        dest.chmod(0o640)
+        folder.chmod(0o555)
+        try:
+            if checksums == [self.WRONG]:
+                with pytest.raises(TeaChecksumError):
+                    client.download_artifact(ARTIFACT_URL, dest, verify_checksums=checksums)
+                assert dest.read_bytes() == b"previous"
+            else:
+                client.download_artifact(ARTIFACT_URL, dest, verify_checksums=checksums)
+                assert dest.read_bytes() == ARTIFACT_CONTENT
+            assert stat.S_IMODE(dest.stat().st_mode) == 0o640
+            assert os.listdir(folder) == ["sbom.json"]
+            assert os.listdir(tmp_path) == ["folder"]
+        finally:
+            folder.chmod(0o755)
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root may write to a read-only folder")
+    @responses.activate
+    def test_new_file_in_a_read_only_folder_is_refused(self, client, tmp_path):
+        responses.get(ARTIFACT_URL, body=ARTIFACT_CONTENT)
+        folder = tmp_path / "folder"
+        folder.mkdir(mode=0o555)
+        with pytest.raises(PermissionError):
+            client.download_artifact(ARTIFACT_URL, folder / "sbom.json")
+        folder.chmod(0o755)
+
     @pytest.mark.parametrize("error", [OSError(errno.ENOSPC, "No space left on device"), KeyboardInterrupt()])
     @responses.activate
     def test_download_is_kept_when_it_cannot_be_copied(self, client, tmp_path, error):

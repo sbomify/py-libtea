@@ -11,6 +11,7 @@ import os
 import re
 import secrets
 import shutil
+import tempfile
 import threading
 import time
 import warnings
@@ -48,7 +49,8 @@ _ERROR_BODY_SNIPPET_BYTES = 200
 # A TEA error body may carry a long `message`; read enough to parse it so `error` is not lost to the snippet cut.
 _ERROR_BODY_PARSE_BYTES = 4096
 _DOWNLOAD_CHUNK_SIZE = 8192
-# What the system answers for a file that can be written but not replaced, such as one mounted on its own (EBUSY).
+# What the system answers for a file that can be written but not replaced: it is mounted on its own (EBUSY), or
+# its folder takes no new file (the others).
 _NOT_REPLACEABLE = frozenset({errno.EACCES, errno.EBUSY, errno.EPERM, errno.EROFS, errno.EXDEV})
 # RFC 6750 section 3: a Bearer challenge whose error attribute (quoted or not) is invalid_token.
 _INVALID_TOKEN_CHALLENGE = re.compile(r'\bBearer\b.*\berror\s*=\s*"?invalid_token\b', re.IGNORECASE)
@@ -147,7 +149,7 @@ def _replacing(dest: Path) -> Iterator[BinaryIO]:
     a read-only one is refused, and what is not a regular file (``/dev/stdout``, a pipe) is written directly.
 
     A file that can be written but not replaced is overwritten by a copy. If that breaks off, the file is damaged,
-    and the error names the temporary file, which is kept.
+    and the error names the temporary file, which is kept. That one is beside ``dest`` if the folder allows it.
     """
     if dest.exists() and not dest.is_file():
         with open(dest, "wb") as f:
@@ -158,18 +160,28 @@ def _replacing(dest: Path) -> Iterator[BinaryIO]:
     if exists and not os.access(final, os.W_OK):
         raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(dest))
     part = final.with_name(f".tea-{secrets.token_hex(8)}.part")
+    replaceable = True
+    try:
+        file = open(part, "xb")
+    except OSError as exc:
+        if not exists or exc.errno not in _NOT_REPLACEABLE:
+            raise
+        replaceable = False
+        fd, name = tempfile.mkstemp(prefix=".tea-", suffix=".part")  # in a shared folder, so for this user only
+        file, part = open(fd, "wb"), Path(name)
     keep = False
     try:
-        with open(part, "xb") as f:
-            if exists:
+        with file:
+            if exists and replaceable:
                 shutil.copymode(final, part)
-            yield f
-        try:
-            os.replace(part, final)
-            return
-        except OSError as exc:
-            if not exists or exc.errno not in _NOT_REPLACEABLE:
-                raise
+            yield file
+        if replaceable:
+            try:
+                os.replace(part, final)
+                return
+            except OSError as exc:
+                if not exists or exc.errno not in _NOT_REPLACEABLE:
+                    raise
         keep = True  # copying empties the old file first: do not lose the new content as well
         try:
             shutil.copyfile(part, final)
