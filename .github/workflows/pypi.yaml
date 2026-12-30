@@ -8,20 +8,18 @@ on:
     types: [published]
 
 jobs:
-  build-and-publish-testpypi:
-    if: github.event_name == 'push'
+  # A job of its own, without a publishing environment: sbomify-action runs a container image by tag and needs
+  # id-token: write to sign in to sbomify, so it must not share a job with the build and the publish step.
+  sbom:
     runs-on: ubuntu-latest
-    environment:
-      name: testpypi
-      url: https://test.pypi.org/p/libtea
     permissions:
+      contents: read
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-
-      - name: Generate SBOM (PEP 770)
+      - name: Generate SBOM (PEP 770, staging)
+        if: github.event_name == 'push'
         uses: sbomify/sbomify-action@c299cf552cb5744bad81e2a3caa55757d78d5ddd # v26.11.0
         env:
           OIDC_AUDIENCE: stage.sbomify.com
@@ -34,6 +32,48 @@ jobs:
           AUGMENT: "true"
           ENRICH: "true"
           UPLOAD: "false"
+
+      - name: Generate SBOM (PEP 770, production)
+        if: github.event_name == 'release'
+        uses: sbomify/sbomify-action@c299cf552cb5744bad81e2a3caa55757d78d5ddd # v26.11.0
+        env:
+          OIDC_AUDIENCE: sbomify.com
+          COMPONENT_ID: 'Xt5ZkVk3DSST'
+          COMPONENT_NAME: 'libtea'
+          LOCK_FILE: uv.lock
+          SBOM_FORMAT: cyclonedx
+          OUTPUT_FILE: libtea.cdx.json
+          AUGMENT: "true"
+          ENRICH: "true"
+          UPLOAD: "false"
+
+      - name: Upload SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pep770-sbom
+          path: libtea.cdx.json
+          if-no-files-found: error
+          retention-days: 7
+
+  build-and-publish-testpypi:
+    if: github.event_name == 'push'
+    needs: sbom
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/libtea
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+
+      # Replaces the committed placeholder that hatch puts into the wheel
+      - name: Download SBOM (PEP 770)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pep770-sbom
 
       - name: Determine version
         id: version
@@ -56,6 +96,7 @@ jobs:
 
   build-and-publish-pypi:
     if: github.event_name == 'release'
+    needs: sbom
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -67,18 +108,11 @@ jobs:
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
 
-      - name: Generate SBOM (PEP 770)
-        uses: sbomify/sbomify-action@c299cf552cb5744bad81e2a3caa55757d78d5ddd # v26.11.0
-        env:
-          OIDC_AUDIENCE: sbomify.com
-          COMPONENT_ID: 'Xt5ZkVk3DSST'
-          COMPONENT_NAME: 'libtea'
-          LOCK_FILE: uv.lock
-          SBOM_FORMAT: cyclonedx
-          OUTPUT_FILE: libtea.cdx.json
-          AUGMENT: "true"
-          ENRICH: "true"
-          UPLOAD: "false"
+      # Replaces the committed placeholder that hatch puts into the wheel
+      - name: Download SBOM (PEP 770)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pep770-sbom
 
       - name: Run tests
         run: |
