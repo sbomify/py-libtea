@@ -4,15 +4,21 @@ This module is an implementation detail. Public consumers should use
 :class:`~libtea.client.TeaClient` instead.
 """
 
+import errno
 import json
 import logging
+import os
 import re
+import secrets
+import shutil
 import threading
 import time
 import warnings
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Self, cast
+from typing import Any, BinaryIO, Self, cast
 from urllib.parse import quote_plus, unquote, urljoin, urlparse, urlsplit
 
 import requests
@@ -129,6 +135,37 @@ class _Retry(Retry):
         if response is not None:
             response.close()
         return retries
+
+
+@contextmanager
+def _replacing(dest: Path) -> Iterator[BinaryIO]:
+    """Open a file that takes the name ``dest`` only when the block succeeds; a failure leaves ``dest`` as it was.
+
+    Otherwise this behaves like writing to ``dest``: a symlink is followed, an existing file keeps its permissions,
+    a read-only one is refused, and what is not a regular file (``/dev/stdout``, a pipe) is written directly.
+    """
+    if dest.exists() and not dest.is_file():
+        with open(dest, "wb") as f:
+            yield f
+        return
+    final = Path(os.path.realpath(dest))
+    exists = final.exists()
+    if exists and not os.access(final, os.W_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(dest))
+    part = final.with_name(f".tea-{secrets.token_hex(8)}.part")
+    try:
+        with open(part, "xb") as f:
+            if exists:
+                shutil.copymode(final, part)
+            yield f
+        try:
+            os.replace(part, final)
+        except OSError:
+            if not exists:
+                raise
+            shutil.copyfile(part, final)  # a file mounted on its own can be written but not replaced
+    finally:
+        part.unlink(missing_ok=True)
 
 
 def probe_endpoint(url: str, timeout: float = 5.0, *, allow_private_ips: bool = False) -> None:
@@ -388,6 +425,7 @@ class TeaHttpClient:
         allow_private_ips: bool = False,
         params: dict[str, str] | None = None,
         authenticated: bool = False,
+        verify: Callable[[dict[str, str]], None] | None = None,
     ) -> dict[str, str]:
         """Download a file and compute checksums on-the-fly.
 
@@ -407,13 +445,14 @@ class TeaHttpClient:
             max_download_bytes: Optional maximum download size in bytes.
             params: Optional query parameters for the first request.
             authenticated: Send the first request with the API credentials.
+            verify: Called with the digests before the file takes its name; what it raises fails the download.
 
         Returns:
             Dict mapping algorithm name to hex digest string.
 
         Raises:
             ValueError: If ``authenticated`` and ``url`` is not under the API base.
-            TeaConnectionError: On network failure. Partial files are deleted.
+            TeaConnectionError: On network failure. ``dest`` changes only when the download succeeds.
             TeaChecksumError: If an unsupported algorithm is requested.
             TeaValidationError: If download exceeds max_download_bytes, fails SSRF check, or a redirect
                 downgrades HTTPS to HTTP.
@@ -465,7 +504,7 @@ class TeaHttpClient:
                     self._raise_for_status(response)
 
                     downloaded = 0
-                    with open(dest, "wb") as f:
+                    with _replacing(dest) as f:
                         for chunk in response.iter_content(chunk_size=_DOWNLOAD_CHUNK_SIZE):
                             downloaded += len(chunk)
                             if max_download_bytes is not None and downloaded > max_download_bytes:
@@ -473,23 +512,18 @@ class TeaHttpClient:
                             f.write(chunk)
                             for h in hashers.values():
                                 h.update(chunk)
+                        digests = {alg: h.hexdigest() for alg, h in hashers.items()}
+                        if verify is not None:
+                            verify(digests)
                 finally:
                     if response is not None:
                         response.close()
         except (requests.ConnectionError, requests.Timeout) as exc:
-            dest.unlink(missing_ok=True)
             raise TeaConnectionError(str(exc)) from exc
         except requests.RequestException as exc:
-            dest.unlink(missing_ok=True)
             raise TeaConnectionError(f"Download failed: {exc}") from exc
-        except BaseException:
-            try:
-                dest.unlink(missing_ok=True)
-            except OSError:
-                logger.warning("Failed to clean up partial download at %s", dest)
-            raise
 
-        return {alg: h.hexdigest() for alg, h in hashers.items()}
+        return digests
 
     def clear_cache(self) -> None:
         """Clear all cached responses."""

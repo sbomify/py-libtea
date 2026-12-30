@@ -867,9 +867,9 @@ class TeaClient:
 
         Args:
             url: Direct download URL for the artifact.
-            dest: Local file path to write to.
-            verify_checksums: Optional list of checksums to verify after download.
-                On mismatch the downloaded file is deleted.
+            dest: Local file path to write to. An existing file is replaced, but only by a complete
+                download whose checksums match; a failed one leaves it as it was.
+            verify_checksums: Optional list of checksums to verify before the file is saved as ``dest``.
             max_download_bytes: Optional maximum download size in bytes.
 
         Returns:
@@ -902,11 +902,11 @@ class TeaClient:
 
         Args:
             uuid: Artifact UUID.
-            dest: Local file path to write to.
+            dest: Local file path to write to. An existing file is replaced, but only by a complete
+                download whose checksums match; a failed one leaves it as it was.
             media_type: Media type of the format to download.
             version: Artifact version number (starts at 1), or ``None`` for the latest.
-            verify_checksums: Optional list of checksums to verify after download.
-                On mismatch the downloaded file is deleted.
+            verify_checksums: Optional list of checksums to verify before the file is saved as ``dest``.
             max_download_bytes: Optional maximum download size in bytes.
 
         Returns:
@@ -947,7 +947,7 @@ class TeaClient:
                     f"Verifying with weak hash algorithm(s): {', '.join(sorted(weak))}. Prefer SHA-256 or stronger.",
                     stacklevel=3,
                 )
-        computed = self._http.download_with_hashes(
+        self._http.download_with_hashes(
             url,
             dest,
             algorithms=algorithms,
@@ -955,19 +955,15 @@ class TeaClient:
             allow_private_ips=self._allow_private_ips,
             params=params,
             authenticated=authenticated,
+            verify=lambda computed: self._verify_checksums(verify_checksums or [], computed, url),
         )
-
-        if verify_checksums:
-            self._verify_checksums(verify_checksums, computed, url, dest)
-
         return dest
 
     @staticmethod
-    def _verify_checksums(checksums: list[Checksum], computed: dict[str, str], url: str, dest: Path) -> None:
-        """Verify computed checksums against expected values, cleaning up on failure.
+    def _verify_checksums(checksums: list[Checksum], computed: dict[str, str], url: str) -> None:
+        """Verify computed checksums against expected values.
 
         Uses :func:`hmac.compare_digest` for constant-time comparison.
-        Deletes the downloaded file at ``dest`` on the first mismatch.
 
         Raises:
             TeaChecksumError: If any checksum does not match.
@@ -976,7 +972,6 @@ class TeaClient:
             alg_name = cs.algorithm_type.value
             expected = cs.algorithm_value.lower()
             if alg_name not in computed:
-                dest.unlink(missing_ok=True)
                 raise TeaChecksumError(
                     f"No computed digest for algorithm: {alg_name}",
                     algorithm=alg_name,
@@ -986,7 +981,6 @@ class TeaClient:
             actual = computed[alg_name].lower()
             # compare_digest raises TypeError on non-ASCII str; such a value cannot be a hex digest anyway.
             if not (expected.isascii() and hmac.compare_digest(actual, expected)):
-                dest.unlink(missing_ok=True)
                 logger.error(
                     "Checksum mismatch for %s: algorithm=%s expected=%s actual=%s",
                     url,
