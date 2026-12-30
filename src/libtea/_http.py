@@ -24,7 +24,7 @@ from urllib3.util.retry import Retry
 
 from libtea._constants import USER_AGENT
 from libtea._hashing import _build_hashers
-from libtea._security import _validate_download_url
+from libtea._security import _CheckedAdapter, _validate_download_url
 from libtea.exceptions import (
     TeaAuthenticationError,
     TeaConnectionError,
@@ -92,11 +92,22 @@ class _Session(requests.Session):
 
     ``requests`` reads all of it to prepare the next request, even with ``allow_redirects=False`` and
     ``stream=True``, which gets around every size limit. libtea follows the ``Location`` header itself.
+
+    Args:
+        allow_private_ips: SSRF-check every address connected to, with or without private ones. ``None`` leaves
+            connections unchecked, which is for a server the user configured.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, allow_private_ips: bool | None = None) -> None:
         super().__init__()
         self.headers["user-agent"] = USER_AGENT
+        if allow_private_ips is not None:
+            self.check_addresses(allow_private_ips=allow_private_ips)
+
+    def check_addresses(self, *, allow_private_ips: bool) -> None:
+        for prefix, adapter in list(self.adapters.items()):
+            retries = cast(HTTPAdapter, adapter).max_retries
+            self.mount(prefix, _CheckedAdapter(allow_private_ips=allow_private_ips, max_retries=retries))
 
     def get_redirect_target(self, resp: requests.Response) -> str | None:
         return None
@@ -120,7 +131,7 @@ class _Retry(Retry):
         return retries
 
 
-def probe_endpoint(url: str, timeout: float = 5.0) -> None:
+def probe_endpoint(url: str, timeout: float = 5.0, *, allow_private_ips: bool = False) -> None:
     """Probe a URL to verify the server is reachable.
 
     Uses a standalone HEAD request with no auth and no retries so that
@@ -129,14 +140,16 @@ def probe_endpoint(url: str, timeout: float = 5.0) -> None:
     Args:
         url: Endpoint URL to probe.
         timeout: Request timeout in seconds.
+        allow_private_ips: Probe an endpoint on localhost or a private address too.
 
     Raises:
+        TeaValidationError: If the endpoint is on an address the SSRF check blocks.
         TeaConnectionError: If the endpoint is unreachable, returns
             HTTP 404/410, or redirects to a different path.
         TeaServerError: If the endpoint returns HTTP 5xx.
     """
     try:
-        with _Session() as session:
+        with _Session(allow_private_ips=allow_private_ips) as session:
             resp = session.head(url, timeout=timeout, allow_redirects=False)
     except requests.RequestException as exc:
         raise TeaConnectionError(str(exc)) from exc
@@ -246,6 +259,10 @@ class TeaHttpClient:
         self._cache_max_entries = 256
         self._cache: dict[tuple[str, frozenset[tuple[str, Any]]], tuple[float, Any]] = {}
         self._cache_lock = threading.Lock()
+
+    def check_addresses(self, *, allow_private_ips: bool) -> None:
+        """SSRF-check API connections as well: for an API base learned from discovery, not configured by the user."""
+        self._session.check_addresses(allow_private_ips=allow_private_ips)
 
     def get_json(self, path: str, *, params: dict[str, Any] | None = None) -> Any:
         """Send GET request and return parsed JSON.
@@ -413,7 +430,7 @@ class TeaHttpClient:
 
         dest.parent.mkdir(parents=True, exist_ok=True)
         try:
-            with _Session() as download_session:
+            with _Session(allow_private_ips=allow_private_ips) as download_session:
                 # Follow redirects manually with SSRF validation at each hop
                 current_url = url
                 session = self._session if authenticated else download_session

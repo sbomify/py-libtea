@@ -1,24 +1,34 @@
-"""SSRF protection for download URLs and discovery redirects.
+"""SSRF protection for every address libtea learns from a server or a TEI.
 
 Validates that URLs target public networks only, blocking private/internal
-IPs, cloud metadata endpoints, and DNS-rebinding attempts. Used by both
-:mod:`libtea._http` (artifact downloads) and :mod:`libtea.discovery`
-(redirect validation).
+IPs and cloud metadata endpoints. :func:`_validate_download_url` checks a URL
+before it is used; :class:`_CheckedAdapter` checks the address a connection is
+made to, so a name that resolves differently the second time gains nothing.
+Used by :mod:`libtea._http` (artifact downloads, endpoints found by discovery)
+and :mod:`libtea.discovery` (the ``.well-known/tea`` host and its redirects).
 """
 
 import ipaddress
 import logging
 import socket
+from typing import Any
 from urllib.parse import urlparse
+from urllib.request import getproxies
+
+from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
+from urllib3.util.retry import Retry
 
 from libtea.exceptions import TeaValidationError
 
 logger = logging.getLogger("libtea")
 
+_LOCAL_HOSTNAMES = frozenset({"localhost", "localhost.localdomain"})
+
 _BLOCKED_HOSTNAMES = frozenset(
     {
-        "localhost",
-        "localhost.localdomain",
         # GCP metadata service
         "metadata.google.internal",
         "metadata.google.internal.",
@@ -30,6 +40,11 @@ _BLOCKED_HOSTNAMES = frozenset(
 
 # RFC 6598 CGNAT range — ipaddress.is_private misses this on Python 3.11+.
 _CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
+
+# The one cloud metadata address (AWS, over IPv6) that is not link-local.
+_AWS_METADATA_IPV6 = ipaddress.IPv6Address("fd00:ec2::254")
+
+_ALLOW_HINT = "; allow_private_ips=True (tea-cli: --allow-private-ips) permits it"
 
 
 def _is_internal_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -49,40 +64,66 @@ def _is_internal_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool
     return False
 
 
+def _is_metadata_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True for the addresses of cloud metadata services, which no option makes reachable."""
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return addr.is_link_local or addr == _AWS_METADATA_IPV6
+
+
+def _check_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, subject: str, *, allow_private_ips: bool) -> None:
+    """Raise TeaValidationError, its message starting with ``subject``, if ``addr`` must not be connected to."""
+    if _is_metadata_ip(addr):
+        raise TeaValidationError(f"{subject} private/internal IP: {addr}")
+    if not allow_private_ips and _is_internal_ip(addr):
+        raise TeaValidationError(f"{subject} private/internal IP: {addr}{_ALLOW_HINT}")
+
+
+def _resolve(hostname: str, *, allow_private_ips: bool) -> list[str]:
+    """Resolve ``hostname`` to the addresses it may be connected at.
+
+    Raises:
+        TeaValidationError: If any of its addresses must not be connected to.
+        OSError, UnicodeError: If it does not resolve.
+    """
+    allowed = []
+    for *_, sockaddr in socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM):
+        try:
+            addr = ipaddress.ip_address(sockaddr[0])
+        except ValueError:
+            continue  # not an IP address, so not one to connect to
+        _check_ip(addr, f"URL hostname {hostname!r} resolves to", allow_private_ips=allow_private_ips)
+        allowed.append(str(addr))
+    return allowed
+
+
 def _validate_resolved_ips(hostname: str) -> None:
     """Resolve hostname via DNS and reject if any resolved IP is private/internal.
 
-    Note: There is an inherent TOCTOU (time-of-check-time-of-use) gap between
-    this DNS check and the actual HTTP request made by ``requests``.  A DNS
-    rebinding attack could return a safe IP here and a malicious IP for the
-    subsequent connection.  Fully closing this gap would require socket-level
-    IP pinning, which ``requests`` does not support.  This check still raises
-    the bar significantly against naive SSRF attempts.
+    The answer may be another one by the time a connection is made. :class:`_CheckedAdapter` covers that.
     """
     try:
-        addr_infos = socket.getaddrinfo(hostname, None)
-    except socket.gaierror as exc:
-        raise TeaValidationError(f"DNS resolution failed for {hostname!r} during SSRF check: {exc}") from exc
-    for _, _, _, _, sockaddr in addr_infos:
-        resolved_ip = sockaddr[0]
-        try:
-            addr = ipaddress.ip_address(resolved_ip)
-            if _is_internal_ip(addr):
-                raise TeaValidationError(f"URL hostname {hostname!r} resolves to private/internal IP: {resolved_ip}")
-        except ValueError:
-            pass
+        _resolve(hostname, allow_private_ips=False)
+    except (OSError, UnicodeError) as exc:  # UnicodeError: a label that is empty or too long
+        hint = "; if only your HTTP proxy resolves names, use allow_private_ips=True (tea-cli: --allow-private-ips)"
+        raise TeaValidationError(
+            f"DNS resolution failed for {hostname!r} during SSRF check: {exc}{hint if getproxies() else ''}"
+        ) from exc
 
 
 def _validate_download_url(url: str, *, allow_private_ips: bool = False) -> None:
-    """Reject download URLs that use non-HTTP schemes or target internal networks.
+    """Reject URLs that use non-HTTP schemes or target internal networks.
 
     Args:
         url: URL to validate.
-        allow_private_ips: When ``True``, skip IP-based SSRF checks (private IP,
-            DNS rebinding). Scheme, hostname-presence, and blocked-hostname
-            (cloud metadata, k8s) validation is always enforced.
+        allow_private_ips: When ``True``, accept localhost and private IPs, and leave a hostname's addresses
+            to the connection. Scheme, hostname-presence, blocked-hostname (cloud metadata, k8s) and
+            link-local validation is always enforced.
     """
-    parsed = urlparse(url)
+    try:
+        parsed = urlparse(url)
+    except ValueError as exc:
+        raise TeaValidationError(f"Invalid URL {url!r}: {exc}") from exc
     if parsed.scheme not in ("http", "https"):
         raise TeaValidationError(f"URL must use http or https scheme, got {parsed.scheme!r}")
     if not parsed.hostname:
@@ -94,13 +135,63 @@ def _validate_download_url(url: str, *, allow_private_ips: bool = False) -> None
     if hostname in _BLOCKED_HOSTNAMES:
         raise TeaValidationError(f"URL must not target internal hosts: {hostname!r}")
 
-    if allow_private_ips:
-        return
+    if hostname in _LOCAL_HOSTNAMES and not allow_private_ips:
+        raise TeaValidationError(f"URL must not target internal hosts: {hostname!r}{_ALLOW_HINT}")
 
     try:
         addr = ipaddress.ip_address(hostname)
-        if _is_internal_ip(addr):
-            raise TeaValidationError(f"URL must not target private/internal IP: {hostname!r}")
-    except ValueError:
-        # Not an IP literal — resolve hostname and check resolved IPs (DNS rebinding protection)
-        _validate_resolved_ips(hostname)
+    except ValueError:  # not an IP literal
+        if not allow_private_ips:
+            _validate_resolved_ips(hostname)
+        return
+    _check_ip(addr, "URL must not target", allow_private_ips=allow_private_ips)
+
+
+def _checked_pools(allow_private_ips: bool) -> dict[str, type[HTTPConnectionPool]]:
+    """urllib3 connection pools whose connections resolve a name once and use only an address that passes."""
+
+    class CheckedConnection(HTTPConnection):
+        def _new_conn(self) -> socket.socket:
+            name = self._dns_host  # what urllib3 connects to; the Host header and TLS keep using the name
+            try:
+                addresses = _resolve(name, allow_private_ips=allow_private_ips)
+            except (OSError, UnicodeError) as exc:
+                raise NewConnectionError(self, f"Failed to resolve {name!r}: {exc}") from exc
+            error: NewConnectionError | ConnectTimeoutError = NewConnectionError(self, f"No address for {name!r}")
+            try:
+                for address in addresses:
+                    self._dns_host = address
+                    try:
+                        return super()._new_conn()
+                    except (NewConnectionError, ConnectTimeoutError) as exc:
+                        error = exc
+            finally:
+                self._dns_host = name
+            raise error
+
+    class CheckedHTTPSConnection(CheckedConnection, HTTPSConnection):
+        pass
+
+    class CheckedPool(HTTPConnectionPool):
+        ConnectionCls = CheckedConnection
+
+    class CheckedHTTPSPool(HTTPSConnectionPool):
+        ConnectionCls = CheckedHTTPSConnection
+
+    return {"http": CheckedPool, "https": CheckedHTTPSPool}
+
+
+class _CheckedAdapter(HTTPAdapter):
+    """Transport for servers the user did not name: refuses to connect to an address the SSRF check blocks.
+
+    A request through a proxy is not covered: the proxy resolves the name, and may itself be on a private address.
+    For those, :func:`_validate_download_url` is the only check.
+    """
+
+    def __init__(self, *, allow_private_ips: bool, max_retries: Retry | int = 0) -> None:
+        self._allow_private_ips = allow_private_ips
+        super().__init__(max_retries=max_retries)
+
+    def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
+        super().init_poolmanager(*args, **kwargs)
+        self.poolmanager.pool_classes_by_scheme = _checked_pools(self._allow_private_ips)

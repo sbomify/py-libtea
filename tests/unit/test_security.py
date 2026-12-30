@@ -79,16 +79,17 @@ class TestSsrfProtection:
             "http://10.0.0.1/file.xml",
             "http://192.168.1.1/file.xml",
             "http://100.64.0.1/file.xml",
+            "http://localhost/file.xml",
+            "http://[::1]/file.xml",
         ],
     )
     def test_allow_private_ips_bypasses_internal_checks(self, url):
-        """allow_private_ips=True skips IP-based SSRF checks."""
+        """allow_private_ips=True accepts localhost and private IPs."""
         _validate_download_url(url, allow_private_ips=True)
 
     @pytest.mark.parametrize(
         "url",
         [
-            "http://localhost/file.xml",
             "https://metadata.google.internal/latest",
             "https://kubernetes.default.svc/api",
         ],
@@ -97,6 +98,26 @@ class TestSsrfProtection:
         """Blocked hostnames (cloud metadata, k8s) are always enforced."""
         with pytest.raises(TeaValidationError, match="internal hosts"):
             _validate_download_url(url, allow_private_ips=True)
+
+    @pytest.mark.parametrize("host", ["169.254.169.254", "[fe80::1]", "[::ffff:169.254.169.254]", "[fd00:ec2::254]"])
+    def test_allow_private_ips_still_rejects_metadata_addresses(self, host):
+        with pytest.raises(TeaValidationError, match="private/internal") as exc:
+            _validate_download_url(f"http://{host}/latest/meta-data/", allow_private_ips=True)
+        assert "permits it" not in str(exc.value)
+
+    @pytest.mark.parametrize("host", ["localhost", "10.0.0.1", "internal.example.com"])
+    def test_refusal_names_the_option(self, host):
+        fake_addr = [(2, 1, 6, "", ("10.0.0.1", 0))]
+        with patch("libtea._security.socket.getaddrinfo", return_value=fake_addr):
+            with pytest.raises(TeaValidationError, match="--allow-private-ips"):
+                _validate_download_url(f"https://{host}/file.xml")
+
+    @pytest.mark.parametrize("url", ["https://[x/file.xml", "https://a..example.com/file.xml"])
+    def test_malformed_host_is_a_validation_error(self, url):
+        """Neither the parser's ValueError nor the resolver's UnicodeError reaches the caller."""
+        with patch("libtea._security.socket.getaddrinfo", side_effect=UnicodeError("label empty or too long")):
+            with pytest.raises(TeaValidationError):
+                _validate_download_url(url)
 
     def test_allow_private_ips_still_rejects_bad_scheme(self):
         """Scheme validation is always enforced, even with allow_private_ips."""

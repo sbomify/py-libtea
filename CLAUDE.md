@@ -43,7 +43,7 @@ _validation.py       Input validation helpers (path segments, page size, Pydanti
 _http.py             TeaHttpClient — low-level requests wrapper, auth (incl. the /token API key exchange),
                      streaming downloads. Also: probe_endpoint() for endpoint failover
 _constants.py        Shared constants (package version for the User-Agent)
-_security.py         SSRF protection (_validate_download_url, DNS rebinding checks, internal IP detection)
+_security.py         SSRF protection (_validate_download_url, _CheckedAdapter, internal IP detection)
 _hashing.py          Checksum hash builders (SHA-*, BLAKE2b-*, MD5)
 discovery.py         TEI parsing, .well-known/tea fetching, SemVer endpoint selection, redirect SSRF protection
 models.py            Pydantic v2 models for all TEA domain objects (frozen, camelCase aliases)
@@ -67,7 +67,7 @@ conformance/         Conformance test suite (optional dependency: pytest)
 - `TeaClient` delegates all HTTP to `TeaHttpClient` — never calls `requests` directly
 - Bearer tokens are NOT sent to artifact download URLs (separate unauthenticated session prevents token leakage to CDNs)
 - Downloads follow redirects manually with SSRF validation at each hop
-- Discovery redirects are validated against internal networks (SSRF protection via `_security._validate_download_url`)
+- Every host learned from a TEI, a `.well-known/tea` document, a redirect or an artifact URL is SSRF-checked twice: `_security._validate_download_url` on the URL, and `_CheckedAdapter` on the address actually connected to. `allow_private_ips` applies to all of them. Only an API base the user configured is exempt; `_connect()` calls `TeaHttpClient.check_addresses()` for a discovered one
 - `_validation._validate()` wraps Pydantic `ValidationError` into `TeaValidationError` so all client errors are `TeaError` subclasses
 - Endpoint failover: `from_well_known()` probes candidates in priority order, skipping unreachable ones. With `version=None` it negotiates 1.0.0 first, then 0.4.0, and the candidates span both versions. `from_tei()` shares the loop (`_connect`) but uses `/discovery?tei=` as the probe: connection errors, 5xx, a non-TEA 404 or an invalid body fail over; a TEA error 404, 401 or 403 ends discovery. A 0.4.0 candidate receives a `tei://` TEI in URN form (`discovery._legacy_tei`, decided by `client.is_legacy`), or is skipped when its type has no 0.4.0 form; `discover()` itself always sends the TEI verbatim
 - `download_artifact_content()` (server-hosted artifact bytes) sends the token only on the first hop, to the API base; every redirect hop goes through the unauthenticated session with SSRF validation

@@ -9,10 +9,24 @@ import threading
 from unittest.mock import patch
 
 import pytest
+import responses
+from click.testing import CliRunner
 
 from libtea._http import TeaHttpClient
+from libtea.cli import app
+from libtea.client import TeaClient
 from libtea.discovery import fetch_well_known
-from libtea.exceptions import TeaConnectionError, TeaDiscoveryError, TeaRequestError, TeaServerError
+from libtea.exceptions import (
+    TeaConnectionError,
+    TeaDiscoveryError,
+    TeaRequestError,
+    TeaServerError,
+    TeaValidationError,
+)
+from libtea.models import TeaWellKnown
+
+UUID = "d4d9f54a-abcf-11ee-ac79-1a52914d44b1"
+TEI = f"tei://tea.example.com/uuid/{UUID}"
 
 ENDLESS = 64 * 1024 * 1024  # stands in for a body without end
 READ_AHEAD = 16 * 1024 * 1024  # more than the socket buffers hold of a body nobody reads
@@ -74,7 +88,7 @@ def server():
     # The CLI entry point, run by other tests, leaves SIGPIPE fatal; here a client hanging up is expected.
     before = signal.signal(signal.SIGPIPE, signal.SIG_IGN)
     httpd = Server()
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    threading.Thread(target=httpd.serve_forever, args=(0.01,), daemon=True).start()
     with patch("socket.getaddrinfo", side_effect=resolve):
         yield httpd
     httpd.shutdown()
@@ -114,8 +128,9 @@ class TestRedirectBodyIsNotRead:
         assert server.sent < READ_AHEAD
 
     def test_discovery(self, server):
-        with pytest.raises(TeaDiscoveryError):
-            fetch_well_known("tea.example.com", scheme="http", port=server.server_port)
+        server.routes["/elsewhere"] = (404, {}, b"")
+        with pytest.raises(TeaDiscoveryError, match="/elsewhere: HTTP 404"):
+            fetch_well_known("tea.example.com", scheme="http", port=server.server_port, allow_private_ips=True)
         assert server.sent < READ_AHEAD
 
 
@@ -129,7 +144,7 @@ def test_body_of_a_retried_error_is_not_read(server):
 
 class TestDiscoveryDocument:
     def _fetch(self, server):
-        return fetch_well_known("tea.example.com", scheme="http", port=server.server_port)
+        return fetch_well_known("tea.example.com", scheme="http", port=server.server_port, allow_private_ips=True)
 
     def test_endless_document_is_refused(self, server):
         server.routes["/.well-known/tea"] = (200, {}, None)
@@ -156,6 +171,191 @@ class TestDiscoveryDocument:
             json.dumps({"schemaVersion": 1, "endpoints": endpoints}).encode(),
         )
         assert len(self._fetch(server).endpoints) == 1000
+
+
+PUBLIC = "93.184.216.34"
+
+
+@pytest.fixture
+def dns():
+    """What each host name resolves to: one list of addresses per lookup, the last one repeated."""
+    answers: dict[str, list[list[str]]] = {}
+
+    def resolve(host, port, *args, **kwargs):
+        if host[0].isdigit() or ":" in host:
+            addresses = [host]
+        elif len(answers[host]) > 1:
+            addresses = answers[host].pop(0)
+        else:
+            addresses = answers[host][0]
+        family = {True: socket.AF_INET6, False: socket.AF_INET}
+        return [(family[":" in ip], socket.SOCK_STREAM, 6, "", (ip, port or 0)) for ip in addresses]
+
+    with patch("socket.getaddrinfo", side_effect=resolve):
+        yield answers
+
+
+def well_known(*urls: str) -> tuple[int, dict[str, str], bytes]:
+    endpoints = [{"url": url, "versions": ["1.0.0"], "priority": round(1 - i / 10, 1)} for i, url in enumerate(urls)]
+    return 200, {}, json.dumps({"schemaVersion": 1, "endpoints": endpoints}).encode()
+
+
+class TestAddressIsCheckedWhenConnecting:
+    """A name that passes the check and then resolves to an internal address must not be connected to."""
+
+    REBIND = [[PUBLIC], ["127.0.0.1"]]
+
+    def test_download(self, server, dns, tmp_path):
+        dns["cdn.example.com"] = list(self.REBIND)
+        server.routes["/file"] = (200, {}, b"internal")
+        with TeaClient(server.url) as client, pytest.raises(TeaValidationError, match="resolves to private/internal"):
+            client.download_artifact(f"http://cdn.example.com:{server.server_port}/file", tmp_path / "f")
+        assert server.requests == []
+        assert not (tmp_path / "f").exists()
+
+    def test_download_redirect(self, server, dns, tmp_path):
+        """The API base is the user's own and may be private; where it redirects to may not."""
+        dns["cdn.example.com"] = list(self.REBIND)
+        target = f"http://cdn.example.com:{server.server_port}/file"
+        server.routes[f"/artifact/{UUID}/latest/download"] = (302, {"Location": target}, b"")
+        with TeaClient(server.url) as client, pytest.raises(TeaValidationError, match="resolves to private/internal"):
+            client.download_artifact_content(UUID, tmp_path / "f", media_type="application/json")
+        assert [path for path, _ in server.requests] == [f"/artifact/{UUID}/latest/download"]
+
+    def test_discovery(self, server, dns):
+        dns["tea.example.com"] = list(self.REBIND)
+        with pytest.raises(TeaDiscoveryError, match="resolves to private/internal"):
+            fetch_well_known("tea.example.com", scheme="http", port=server.server_port)
+        assert server.requests == []
+
+    @pytest.mark.parametrize("connect", [TeaClient.from_well_known, lambda d, **kw: TeaClient.from_tei(TEI, **kw)])
+    def test_endpoint(self, server, dns, connect):
+        dns["api.example.com"] = list(self.REBIND)
+        document = TeaWellKnown.model_validate_json(well_known(f"http://api.example.com:{server.server_port}")[2])
+        with (
+            patch("libtea.client.fetch_well_known", return_value=document),
+            pytest.raises(TeaDiscoveryError, match="resolves to private/internal"),
+        ):
+            connect("tea.example.com", scheme="http", max_retries=0)
+        assert server.requests == []
+
+    def test_later_api_request(self, server, dns):
+        """The client keeps checking after the endpoint was accepted."""
+        dns["api.example.com"] = [["127.0.0.1"]]
+        with TeaHttpClient(f"http://api.example.com:{server.server_port}") as client:
+            client.check_addresses(allow_private_ips=False)
+            with pytest.raises(TeaValidationError, match="resolves to private/internal"):
+                client.get_json("/thing")
+        assert server.requests == []
+
+
+class TestLearnedEndpointOnPrivateAddress:
+    """An endpoint a .well-known document lists is no more trusted than a download URL."""
+
+    @pytest.fixture(autouse=True)
+    def _dns(self, dns):
+        dns["tea.example.com"] = dns["good.example.com"] = [[PUBLIC]]
+        dns["inside.example.com"] = [["10.0.0.5"]]
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://10.0.0.5",
+            "https://localhost:8443",
+            "https://169.254.169.254",
+            "https://[::1]",
+            "https://inside.example.com/tea",
+            "https://[x",
+        ],
+    )
+    @responses.activate
+    def test_refused_and_next_one_used(self, url):
+        document = json.loads(well_known(url, "https://good.example.com/tea")[2])
+        responses.get("https://tea.example.com/.well-known/tea", json=document)
+        responses.head("https://good.example.com/tea/v1.0.0")
+        with TeaClient.from_well_known("tea.example.com") as client:
+            assert client._http._base_url == "https://good.example.com/tea/v1.0.0"
+        assert len(responses.calls) == 2
+
+    @responses.activate
+    def test_refused_for_a_tei_without_sending_the_token(self):
+        responses.get("https://tea.example.com/.well-known/tea", json=json.loads(well_known("https://10.0.0.5")[2]))
+        with pytest.raises(TeaDiscoveryError, match="must not target private/internal IP.*--allow-private-ips"):
+            TeaClient.from_tei(TEI, token="secret")
+        assert len(responses.calls) == 1
+
+    @pytest.mark.parametrize("domain", ["localhost", "10.0.0.5", "inside.example.com"])
+    @responses.activate
+    def test_discovery_domain_itself(self, domain):
+        with pytest.raises(TeaDiscoveryError, match="--allow-private-ips"):
+            fetch_well_known(domain)
+        assert len(responses.calls) == 0
+
+
+class TestPrivateServerOnPurpose:
+    """What someone running a TEA server on localhost or a private network relies on."""
+
+    @pytest.fixture(autouse=True)
+    def _server(self, server, dns):
+        dns["localhost"] = dns["tea.example.com"] = [["::1", "127.0.0.1"]]  # only the second one answers
+        base = f"http://localhost:{server.server_port}"
+        server.routes["/.well-known/tea"] = (302, {"Location": "/.well-known/tea/"}, b"")
+        server.routes["/.well-known/tea/"] = well_known(f"{base}/tea")
+        result = [{"productReleaseUuid": UUID, "servers": [{"rootUrl": base, "versions": ["1.0.0"]}]}]
+        server.routes["/tea/v1.0.0/discovery"] = (200, {}, json.dumps(result).encode())
+        server.routes["/tea/v1.0.0"] = (200, {}, b"")
+        server.routes["/file"] = (200, {}, b"content")
+
+    @pytest.mark.parametrize("domain", ["localhost", "tea.example.com"])
+    def test_discovered_with_the_option(self, server, tmp_path, domain):
+        client, results = TeaClient.from_tei(
+            TEI, domain=domain, scheme="http", port=server.server_port, allow_private_ips=True
+        )
+        with client:
+            assert results[0].product_release_uuid == UUID
+            client.download_artifact(f"http://localhost:{server.server_port}/file", tmp_path / "f")
+        assert (tmp_path / "f").read_bytes() == b"content"
+        # Connecting to a checked address does not change the name the server is asked for.
+        assert server.requests[0] == ("/.well-known/tea", f"{domain}:{server.server_port}")
+
+    def test_cli_with_the_option(self, server):
+        args = ["discover", TEI, "-q", "--domain", "localhost", "--use-http", "--port", str(server.server_port)]
+        refused = CliRunner().invoke(app, args)
+        assert refused.exit_code == 1
+        assert "--allow-private-ips" in refused.stderr
+        assert CliRunner().invoke(app, [*args, "--allow-private-ips"]).stdout == f"{UUID}\n"
+
+    def test_base_url_needs_no_option(self, server):
+        with TeaClient(f"http://localhost:{server.server_port}/tea/v1.0.0") as client:
+            assert client.discover(TEI)[0].product_release_uuid == UUID
+
+    @pytest.mark.parametrize("ip", ["169.254.169.254", "fd00:ec2::254"])
+    def test_metadata_address_is_refused_even_so(self, server, dns, ip):
+        dns["localhost"] = [[ip]]
+        with pytest.raises(TeaDiscoveryError, match="resolves to private/internal"):
+            fetch_well_known("localhost", scheme="http", port=server.server_port, allow_private_ips=True)
+
+    def test_proxy_on_a_private_address(self, server, dns, monkeypatch):
+        """The address check is about the server, not about the proxy the user set up."""
+        dns["tea.example.com"] = [[PUBLIC]]
+        monkeypatch.setenv("http_proxy", server.url)
+        server.routes["http://tea.example.com/.well-known/tea"] = well_known("https://api.example.com/tea")
+        assert fetch_well_known("tea.example.com", scheme="http").endpoints[0].url == "https://api.example.com/tea"
+
+    def test_proxy_that_alone_resolves_names(self, server, dns, monkeypatch):
+        monkeypatch.setenv("http_proxy", server.url)
+        server.routes["http://tea.example.com/.well-known/tea"] = well_known("https://api.example.com/tea")
+        with patch("libtea._security.socket.getaddrinfo", side_effect=socket.gaierror("unknown")):
+            with pytest.raises(TeaDiscoveryError, match="only your HTTP proxy resolves names.*--allow-private-ips"):
+                fetch_well_known("tea.example.com", scheme="http")
+        assert fetch_well_known("tea.example.com", scheme="http", allow_private_ips=True).endpoints
+
+
+def test_name_that_no_longer_resolves_is_a_connection_error():
+    with TeaHttpClient("https://gone.invalid", max_retries=0) as client:
+        client.check_addresses(allow_private_ips=False)
+        with pytest.raises(TeaConnectionError, match="Failed to resolve"):
+            client.get_json("/thing")
 
 
 def test_api_answer_cut_short_is_a_connection_error(server):

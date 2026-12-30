@@ -20,6 +20,7 @@ from semver import Version
 
 from libtea._hashing import WEAK_HASH_ALGORITHMS
 from libtea._http import TeaHttpClient, probe_endpoint
+from libtea._security import _validate_download_url
 from libtea._validation import (
     _MAX_PAGE_SIZE_V1,
     _validate,
@@ -198,9 +199,9 @@ class TeaClient:
             port: Optional port for ``.well-known`` resolution.
             max_retries: Retry count on 5xx (default 3).
             backoff_factor: Backoff multiplier (default 0.5).
-            allow_private_ips: Allow artifact downloads from private/internal IPs
-                (default False). Only affects artifact downloads, not discovery
-                redirect validation which always enforces SSRF protection.
+            allow_private_ips: Accept localhost and private/internal IPs (default False): for
+                ``domain`` itself, its redirects, the endpoints it lists and artifact downloads.
+                Cloud metadata addresses are refused either way.
             cache_ttl: Optional response cache TTL in seconds.
 
         Returns:
@@ -300,7 +301,9 @@ class TeaClient:
         cache_ttl: float | None,
     ) -> tuple[Self, list[DiscoveryInfo]]:
         """Try the ``.well-known/tea`` candidates in order: a HEAD probe, or resolving ``tei`` when given."""
-        well_known = fetch_well_known(domain, timeout=timeout, scheme=scheme, port=port)
+        well_known = fetch_well_known(
+            domain, timeout=timeout, scheme=scheme, port=port, allow_private_ips=allow_private_ips
+        )
         # Ordered (endpoint URL, advertised version) attempts: highest version first, then endpoint priority.
         # Without an explicit ``version`` every supported version contributes, so failover can cross versions.
         wanted_versions = (version,) if version is not None else SUPPORTED_SPEC_VERSIONS
@@ -341,14 +344,15 @@ class TeaClient:
                 continue
             tried.add((url, advertised))
             base_url = f"{url}/v{advertised}"
-            if scheme == "https" and urlsplit(base_url).scheme != "https":
+            if scheme == "https" and not base_url.startswith("https://"):
                 # TEA 1.0.0: a client shall reject an http base URL learned from discovery.
                 errors.append((base_url, TeaDiscoveryError("non-HTTPS endpoint learned from .well-known rejected")))
                 logger.warning("Endpoint %s is not HTTPS, trying next", base_url)
                 continue
             try:
+                _validate_download_url(base_url, allow_private_ips=allow_private_ips)
                 if tei is None:
-                    probe_endpoint(base_url, timeout=min(timeout, 5.0))
+                    probe_endpoint(base_url, timeout=min(timeout, 5.0), allow_private_ips=allow_private_ips)
                 client = cls(
                     base_url=base_url,
                     token=token,
@@ -360,7 +364,9 @@ class TeaClient:
                     cache_ttl=cache_ttl,
                     spec_version=advertised,
                 )
-            except (TeaConnectionError, TeaServerError, ValueError) as exc:  # ValueError: credentials over http
+                client._http.check_addresses(allow_private_ips=allow_private_ips)
+            except (TeaConnectionError, TeaServerError, TeaValidationError, ValueError) as exc:
+                # TeaValidationError: a private address; ValueError: credentials over http
                 logger.warning("Endpoint %s unusable, trying next: %s", base_url, exc)
                 errors.append((base_url, exc))
                 continue

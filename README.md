@@ -30,7 +30,7 @@ TEA is an open standard for discovering and retrieving software transparency art
 - Download of artifact content hosted by the TEA server itself (TEA 1.x)
 - Optional TTL response caching
 - Endpoint failover with SemVer-compatible version selection, through to `/discovery` (`from_tei`)
-- SSRF protection — blocks private IPs, cloud metadata endpoints, DNS rebinding
+- SSRF protection for downloads and discovered servers: blocks private IPs, cloud metadata endpoints, DNS rebinding
 - Bearer token and API key authentication (exchanged at `/token` on TEA 1.x; HTTP basic auth on 0.4.0)
 - Bearer token isolation — tokens are never sent to artifact download hosts
 - `TeaClientProtocol` for dependency inversion and test doubles
@@ -369,17 +369,17 @@ Only JSON API responses are cached — artifact downloads are never cached.
 
 ### Private network access
 
-By default, artifact downloads are blocked from private/internal IPs (SSRF protection). For local development:
+A TEI, a `.well-known/tea` document and an artifact all name hosts that you did not choose. By default libtea refuses such a host on localhost or a private/internal IP (SSRF protection), directly or through a redirect. It checks the address it connects to, not just an earlier DNS answer. To use a server on your own machine or network, allow it:
 
 ```python
 client = TeaClient.from_well_known(
     "trust.local",
     scheme="http",
-    allow_private_ips=True,  # allows downloads from 127.0.0.1, 10.x, etc.
+    allow_private_ips=True,  # allows localhost, 127.0.0.1, 10.x, etc.
 )
 ```
 
-Scheme validation and cloud metadata endpoint blocking are always enforced. If the API base itself is a private address and its download endpoint redirects to its own host, `download_artifact_content` checks that redirect too, so it needs `allow_private_ips=True`.
+A server you name yourself with `TeaClient(base_url=...)` needs no option. `fetch_well_known` takes `allow_private_ips` too. Scheme validation and cloud metadata endpoint blocking are always enforced. Behind an HTTP proxy the proxy makes the connection, so only the URL is checked: a name must resolve on this machine, or `allow_private_ips=True` leaves it to the proxy. If the API base itself is a private address and its download endpoint redirects to its own host, `download_artifact_content` checks that redirect too, so it needs `allow_private_ips=True`.
 
 ### Testing with TeaClientProtocol
 
@@ -409,7 +409,7 @@ These flags can be placed before or after the subcommand name. They appear under
 --json             Output raw JSON instead of rich-formatted tables
 --verbose, -v      Show verbose output (libtea debug logs)
 --debug, -d        Show debug output (full HTTP firehose including urllib3)
---allow-private-ips  Allow artifact downloads from private/internal IPs
+--allow-private-ips  Allow localhost and private/internal IPs (discovery and downloads)
 --no-input         Never prompt for input (for scripts and CI)
 --no-color         Disable colored output (also respects NO_COLOR)
 --output, -o FILE  Write formatted output to a file instead of stdout
@@ -652,6 +652,12 @@ Exception hierarchy:
 Using a bearer token or `basic_auth` over plaintext HTTP raises `ValueError` immediately — HTTPS is required for authenticated requests.
 
 ## Upgrading
+
+### From 26.11.3
+
+- A server found by discovery is now SSRF-checked like a download URL: a `.well-known/tea` host, a redirect from it or an endpoint it lists that is on localhost or a private/internal IP is refused unless you pass `allow_private_ips=True` (`tea-cli --allow-private-ips`). That option used to cover downloads only. A server given as `base_url` / `--base-url` is not checked. `fetch_well_known` has a new `allow_private_ips` argument, `False` by default. The option now accepts `localhost` as well, and no longer lets a link-local (cloud metadata) address through.
+
+### From 0.5.1
 
 libtea now targets TEA 1.0.0 and still talks to 0.4.0 servers. These Python API changes can break code written against libtea 0.5.1.
 

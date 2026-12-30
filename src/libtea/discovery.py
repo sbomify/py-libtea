@@ -200,6 +200,7 @@ def fetch_well_known(
     timeout: float = 10.0,
     scheme: str = "https",
     port: int | None = None,
+    allow_private_ips: bool = False,
 ) -> TeaWellKnown:
     """Fetch and parse the .well-known/tea discovery document from a domain.
 
@@ -209,13 +210,15 @@ def fetch_well_known(
         scheme: URL scheme, ``"https"`` (default) or ``"http"``.
         port: Optional port number. Default ports (443 for https, 80 for http)
             are omitted from the URL.
+        allow_private_ips: Accept a domain, or a redirect, on localhost or a private/internal
+            address (default False). Cloud metadata addresses are refused either way.
 
     Returns:
         Parsed well-known document with endpoint list.
 
     Raises:
-        TeaDiscoveryError: If the domain is invalid, unreachable, or returns
-            an invalid document or one over 1 MiB.
+        TeaDiscoveryError: If the domain is invalid, unreachable, on a private address
+            without ``allow_private_ips``, or returns an invalid document or one over 1 MiB.
     """
     if scheme not in ("http", "https"):
         raise TeaDiscoveryError(f"Invalid scheme: {scheme!r}. Must be 'http' or 'https'.")
@@ -237,6 +240,11 @@ def fetch_well_known(
     else:
         url = f"{scheme}://{domain}:{resolved_port}/.well-known/tea"
 
+    try:
+        _validate_download_url(url, allow_private_ips=allow_private_ips)
+    except TeaValidationError as exc:
+        raise TeaDiscoveryError(f"Discovery for {domain} refused: {exc}") from exc
+
     logger.debug("Fetching well-known discovery document: %s", url)
     _max_discovery_redirects = 5
     current_url = url
@@ -245,7 +253,7 @@ def fetch_well_known(
         # (automatic redirects would allow intermediate hops to internal IPs).
         response = None
         redirects = 0
-        session = _Session()
+        session = _Session(allow_private_ips=allow_private_ips)
         try:
             while True:
                 response = session.get(current_url, stream=True, timeout=timeout, allow_redirects=False)
@@ -270,7 +278,7 @@ def fetch_well_known(
                             "Use scheme='http' explicitly if plaintext is intended."
                         )
                     try:
-                        _validate_download_url(current_url)
+                        _validate_download_url(current_url, allow_private_ips=allow_private_ips)
                     except TeaValidationError as exc:
                         raise TeaDiscoveryError(
                             f"Discovery for {domain} redirected to a blocked or disallowed URL"
@@ -304,6 +312,8 @@ def fetch_well_known(
             if response is not None:
                 response.close()
             session.close()
+    except TeaValidationError as exc:  # the name resolved to a blocked address when connecting
+        raise TeaDiscoveryError(f"Discovery for {domain} refused: {exc}") from exc
     except requests.ConnectionError as exc:
         logger.warning("Discovery connection error for %s: %s", current_url, exc)
         raise TeaDiscoveryError(f"Failed to connect to {current_url}: {exc}") from exc

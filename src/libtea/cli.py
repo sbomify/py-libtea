@@ -111,7 +111,7 @@ def shared_options(fn):  # type: ignore[no-untyped-def]
             click.option(
                 "--allow-private-ips",
                 is_flag=True,
-                help="Allow artifact downloads from private/internal IPs (relaxes SSRF checks for downloads only)",
+                help="Allow localhost and private/internal IPs for servers found by discovery and for artifact downloads",
             ),
             click.option(
                 "--json", "output_json", is_flag=True, help="Output raw JSON instead of rich-formatted tables"
