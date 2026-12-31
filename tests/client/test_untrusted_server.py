@@ -433,6 +433,18 @@ class TestCredentialsAfterPlaintextDiscovery:
         assert not any("attacker" in call.request.url for call in responses.calls)
 
     @responses.activate
+    def test_host_is_compared_as_it_is_requested(self):
+        """Not as urllib.parse reads it: that depends on the Python version, and differs for both of these."""
+        document = json.loads(
+            well_known(r"https://attacker.example.com\[tea.example.com]", "https://tea%2Eexample.com")[2]
+        )
+        responses.get("http://tea.example.com/.well-known/tea", json=document)
+        responses.head("https://tea.example.com/v1.0.0")
+        with TeaClient.from_well_known("tea.example.com", scheme="http", token="secret") as client:
+            assert client._http._base_url == "https://tea%2Eexample.com/v1.0.0"
+        assert not any("attacker" in call.request.url for call in responses.calls)
+
+    @responses.activate
     def test_error_says_why(self):
         responses.get("http://tea.example.com/.well-known/tea", json=json.loads(well_known("https://a.example.com")[2]))
         with pytest.raises(TeaDiscoveryError, match="credentials are not sent to an endpoint outside tea.example.com"):

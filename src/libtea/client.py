@@ -356,8 +356,8 @@ class TeaClient:
                 logger.warning("Endpoint %s is not HTTPS, trying next", base_url)
                 continue
             try:
-                _validate_download_url(base_url, allow_private_ips=allow_private_ips)
-                if scheme == "http" and (token or basic_auth) and urlsplit(base_url).hostname != domain.lower():
+                host = _validate_download_url(base_url, allow_private_ips=allow_private_ips)
+                if scheme == "http" and (token or basic_auth) and host != domain.lower():
                     # Anyone on the network path can put a host of theirs into a plaintext document.
                     raise ValueError(
                         f"credentials are not sent to an endpoint outside {domain} that was found over plaintext HTTP"

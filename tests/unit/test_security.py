@@ -162,6 +162,12 @@ class TestSsrfProtection:
         with pytest.raises(TeaValidationError, match="must not target private/internal IP: 169.254.169.254"):
             _validate_download_url(url, allow_private_ips=allow_private_ips)
 
+    def test_returns_the_host_that_requests_asks_for(self):
+        """Some Python versions find tea.example.com in this one, others refuse to parse it."""
+        url = r"https://CDN.example.com\[tea.example.com]/v1.0.0"
+        assert urlsplit(requests.Request("GET", url).prepare().url).hostname == "cdn.example.com"
+        assert _validate_download_url(url) == "cdn.example.com"
+
     @pytest.mark.parametrize("allow_private_ips", [False, True])
     @pytest.mark.parametrize(
         "host",

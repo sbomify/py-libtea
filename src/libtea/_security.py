@@ -153,7 +153,7 @@ def _validate_resolved_ips(hostname: str) -> None:
         ) from exc
 
 
-def _validate_download_url(url: str, *, allow_private_ips: bool = False) -> None:
+def _validate_download_url(url: str, *, allow_private_ips: bool = False) -> str:
     """Reject URLs that use non-HTTP schemes or target internal networks.
 
     Args:
@@ -162,6 +162,9 @@ def _validate_download_url(url: str, *, allow_private_ips: bool = False) -> None
             to the connection, or, if a proxy makes that one, accept a DNS name that does not resolve here.
             Scheme, hostname-presence, blocked-hostname (cloud metadata, k8s), link-local and metadata-address
             validation is always enforced.
+
+    Returns:
+        The host that a request to ``url`` goes to, in lower case. ``urlsplit(url).hostname`` can be another one.
     """
     if not isinstance(url, str):  # None: an artifact format without a url
         raise TeaValidationError(f"URL must be a string, got {url!r}")
@@ -199,6 +202,7 @@ def _validate_download_url(url: str, *, allow_private_ips: bool = False) -> None
             if not _DNS_NAME.fullmatch(hostname):
                 raise TeaValidationError(f"URL hostname {hostname!r} is neither an IP address nor a DNS name") from exc
             # else maybe only the proxy resolves names
+    return hostname
 
 
 def _checked_pools(allow_private_ips: bool) -> dict[str, type[HTTPConnectionPool]]:
