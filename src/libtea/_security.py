@@ -145,6 +145,8 @@ def _validate_download_url(url: str, *, allow_private_ips: bool = False) -> None
             Scheme, hostname-presence, blocked-hostname (cloud metadata, k8s), link-local and metadata-address
             validation is always enforced.
     """
+    if not isinstance(url, str):  # None: an artifact format without a url
+        raise TeaValidationError(f"URL must be a string, got {url!r}")
     try:
         # As requests does it. Another parser can find another host in the same text, and then the wrong one is checked.
         parsed = parse_url(url.lstrip())

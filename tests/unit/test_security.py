@@ -34,6 +34,11 @@ class TestValidateDownloadUrl:
         with pytest.raises(TeaValidationError, match="must include a hostname"):
             _validate_download_url("http:///path/only")
 
+    def test_rejects_the_missing_url_of_an_artifact_format(self):
+        """``ArtifactFormat.url`` is None when the TEA server hosts the format itself."""
+        with pytest.raises(TeaValidationError, match="must be a string, got None"):
+            _validate_download_url(None)
+
     def test_accepts_http(self):
         _validate_download_url("http://example.com/file.xml")
 
