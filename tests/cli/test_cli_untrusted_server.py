@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import re
 from unittest.mock import patch
 
 import pytest
@@ -250,6 +251,14 @@ class TestServerTextOnTheTerminal:
         assert result.exit_code == 0, result.output
         assert "Name  [2K" in result.stdout
         self.assert_plain(result.stdout)
+
+    @responses.activate
+    def test_conformance_log(self, caplog):
+        responses.get(re.compile(f"{SERVER}/.*"), status=400, body="\x1b[2K\nResults: 28 passed")
+        runner.invoke(app, ["conformance", "-v", "--base-url", f"{SERVER}/v1.0.0", "--product-uuid", UUID])
+        assert "\n  Results: 28 passed" in caplog.text
+        assert "\nResults: 28 passed" not in caplog.text
+        self.assert_plain(caplog.text)
 
     @responses.activate
     def test_error_and_log(self, caplog):

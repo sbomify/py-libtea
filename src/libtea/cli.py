@@ -64,7 +64,8 @@ def _plain_log(record: logging.LogRecord) -> bool:
 
 def _configure_logging(*, verbose: bool, debug: bool) -> None:
     """Set up logging based on --verbose / --debug flags."""
-    logger.addFilter(_plain_log)
+    for name in ("libtea", "libtea.conformance"):  # a filter does not see the records of a child logger
+        logging.getLogger(name).addFilter(_plain_log)
     if debug:
         logging.basicConfig(level=logging.DEBUG, format="%(levelname)s %(name)s: %(message)s", stream=sys.stderr)
         logging.getLogger("libtea").setLevel(logging.DEBUG)
