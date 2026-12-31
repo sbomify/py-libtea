@@ -206,12 +206,14 @@ def _replacing(dest: Path) -> Iterator[BinaryIO]:
 def probe_endpoint(url: str, timeout: float = 5.0, *, allow_private_ips: bool = False) -> None:
     """Probe a URL to verify the server is reachable.
 
-    Uses a standalone HEAD request with no auth and no retries so that
-    failover between candidates is fast.
+    Uses standalone HEAD requests with no auth and no retries so that
+    failover between candidates is fast. TEA defines no resource at the API
+    base itself, so a 404/410 there counts only if ``/discovery``, which both
+    TEA versions define, is not found either.
 
     Args:
-        url: Endpoint URL to probe.
-        timeout: Request timeout in seconds.
+        url: Endpoint URL to probe, the API base.
+        timeout: Timeout of each request in seconds.
         allow_private_ips: Probe an endpoint on localhost or a private address too.
 
     Raises:
@@ -223,6 +225,9 @@ def probe_endpoint(url: str, timeout: float = 5.0, *, allow_private_ips: bool = 
     try:
         with _Session(allow_private_ips=allow_private_ips) as session:
             resp = session.head(url, timeout=timeout, allow_redirects=False)
+            if resp.status_code in (404, 410):
+                url = f"{url}/discovery"
+                resp = session.head(url, timeout=timeout, allow_redirects=False)
     except requests.RequestException as exc:
         raise TeaConnectionError(str(exc)) from exc
     if 300 <= resp.status_code < 400:
