@@ -1,6 +1,9 @@
+import socket
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import pytest
+import requests
 
 from libtea._security import _is_internal_ip, _validate_download_url, _validate_resolved_ips
 from libtea.exceptions import TeaValidationError
@@ -138,6 +141,33 @@ class TestSsrfProtection:
         with patch("libtea._security.socket.getaddrinfo", side_effect=UnicodeError("label empty or too long")):
             with pytest.raises(TeaValidationError):
                 _validate_download_url(url)
+
+    @pytest.mark.parametrize("allow_private_ips", [False, True])
+    @pytest.mark.parametrize(
+        "url",
+        [
+            r"http://169.254.169.254\@tea.example.com/file.xml",
+            r"http://169.254.169.254\.example.com/file.xml",
+            "http://169%2e254.169.254/file.xml",
+        ],
+    )
+    def test_judges_the_host_that_requests_asks_for(self, url, allow_private_ips):
+        """urllib.parse finds another host in these."""
+        assert urlsplit(requests.Request("GET", url).prepare().url).hostname == "169.254.169.254"
+        with pytest.raises(TeaValidationError, match="must not target private/internal IP: 169.254.169.254"):
+            _validate_download_url(url, allow_private_ips=allow_private_ips)
+
+    @pytest.mark.parametrize(
+        "url, name",
+        [
+            ("https://b\u00fccher.example.com/file.xml", "xn--bcher-kva.example.com"),
+            ("https://user:secret@CDN.example.com:8443/file.xml", "cdn.example.com"),
+            (" https://my_bucket.example.com/a file.xml", "my_bucket.example.com"),
+        ],
+    )
+    def test_unusual_but_valid_url_is_accepted(self, url, name):
+        _validate_download_url(url)
+        socket.getaddrinfo.assert_called_once_with(name, None, type=socket.SOCK_STREAM)
 
     def test_allow_private_ips_still_rejects_bad_scheme(self):
         """Scheme validation is always enforced, even with allow_private_ips."""

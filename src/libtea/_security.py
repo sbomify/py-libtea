@@ -12,13 +12,13 @@ import ipaddress
 import logging
 import socket
 from typing import Any
-from urllib.parse import urlparse
 from urllib.request import getproxies
 
 from requests.adapters import HTTPAdapter
 from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
+from urllib3.util import parse_url
 from urllib3.util.retry import Retry
 
 from libtea.exceptions import TeaValidationError
@@ -143,7 +143,8 @@ def _validate_download_url(url: str, *, allow_private_ips: bool = False) -> None
             link-local and metadata-address validation is always enforced.
     """
     try:
-        parsed = urlparse(url)
+        # As requests does it. Another parser can find another host in the same text, and then the wrong one is checked.
+        parsed = parse_url(url.lstrip())
     except ValueError as exc:
         raise TeaValidationError(f"Invalid URL {url!r}: {exc}") from exc
     if parsed.scheme not in ("http", "https"):
@@ -151,7 +152,7 @@ def _validate_download_url(url: str, *, allow_private_ips: bool = False) -> None
     if not parsed.hostname:
         raise TeaValidationError(f"URL must include a hostname: {url!r}")
 
-    hostname = parsed.hostname.lower()
+    hostname = parsed.hostname.lower().strip("[]")
 
     # Always enforce blocked hostnames (cloud metadata, k8s) even with allow_private_ips
     if hostname in _BLOCKED_HOSTNAMES:
