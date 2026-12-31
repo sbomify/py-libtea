@@ -506,3 +506,18 @@ class TestMalformedServerData:
         server.routes["/thing"] = (200, {"Content-Length": length}, b"{}")
         with TeaHttpClient(server.url) as client:
             assert client.get_json("/thing") == {}
+
+
+@pytest.mark.parametrize("dead, found", [(19, True), (20, False)])
+@responses.activate
+def test_a_list_of_dead_endpoints_ends(dead, found):
+    endpoints = [{"url": f"https://e{i}.example.com", "versions": ["1.0.0"]} for i in range(dead)]
+    endpoints.append({"url": "https://live.example.com", "versions": ["1.0.0"], "priority": 0.5})
+    responses.get("https://tea.example.com/.well-known/tea", json={"schemaVersion": 1, "endpoints": endpoints})
+    responses.head("https://live.example.com/v1.0.0")
+    if found:
+        TeaClient.from_well_known("tea.example.com").close()
+    else:
+        with pytest.raises(TeaDiscoveryError, match="All 20 endpoint"):
+            TeaClient.from_well_known("tea.example.com")
+    assert len(responses.calls) == 21

@@ -80,6 +80,9 @@ _P = TypeVar("_P", bound=_PaginatedResponse[typing.Any])
 # minting endless distinct tokens cannot loop forever; make it a parameter if real catalogs get that big.
 _MAX_PAGES = 10_000
 
+# A dead endpoint can take several timeouts, and the .well-known document that lists them comes from anyone.
+_MAX_ENDPOINTS_TRIED = 20
+
 #: Largest artifact download unless the caller gives another limit: the server decides how much it sends.
 DEFAULT_MAX_DOWNLOAD_BYTES = 1024**3
 
@@ -348,6 +351,9 @@ class TeaClient:
         for url, advertised in candidates():
             if (url, advertised) in tried:
                 continue
+            if len(tried) == _MAX_ENDPOINTS_TRIED:
+                logger.warning("%s lists more endpoints, but only %d are tried", domain, _MAX_ENDPOINTS_TRIED)
+                break
             tried.add((url, advertised))
             base_url = f"{url}/v{advertised}"
             if scheme == "https" and not base_url.startswith("https://"):

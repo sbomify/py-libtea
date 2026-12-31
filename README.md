@@ -667,6 +667,7 @@ Using a bearer token or `basic_auth` over plaintext HTTP raises `ValueError` imm
 - A download replaces an existing file instead of writing into it, so the file then belongs to the user who runs the download. It needs free space for both files for a moment.
 - With `scheme="http"` (`--use-http`), credentials are not sent to a discovered endpoint on another host than the domain.
 - `download_artifact`, `download_artifact_content` and `tea-cli download` stop at 1 GiB per file by default. Set `max_download_bytes` (`--max-download-bytes`) for larger ones; in Python, `None` means no limit.
+- `from_well_known`, `from_tei` and `tea-cli` try at most 20 endpoints of a `.well-known/tea` document, the highest version first and then by priority. One that offers two versions counts twice.
 
 ### From 0.5.1
 

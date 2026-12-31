@@ -396,7 +396,7 @@ Using credentials over plaintext HTTP raises an error. Use `--use-http` only for
 
 ## Discovery Failover
 
-A TEI given without `--base-url` (`discover`, `inspect`, `download`) is resolved at each `.well-known/tea` endpoint of its domain (or of `--domain`) in turn until one answers `/discovery`. TEA 1.0.0 endpoints are tried before 0.4.0 ones; a legacy URN TEI only goes to 0.4.0 endpoints. An unreachable endpoint, a 5xx, a 404 that is not a TEA error or an invalid body moves on to the next one. A TEA error 404 (for example `OBJECT_UNKNOWN`), 401 or 403 stops there.
+A TEI given without `--base-url` (`discover`, `inspect`, `download`) is resolved at each `.well-known/tea` endpoint of its domain (or of `--domain`) in turn until one answers `/discovery`. TEA 1.0.0 endpoints are tried before 0.4.0 ones; a legacy URN TEI only goes to 0.4.0 endpoints. An unreachable endpoint, a 5xx, a 404 that is not a TEA error or an invalid body moves on to the next one. At most 20 are tried. A TEA error 404 (for example `OBJECT_UNKNOWN`), 401 or 403 stops there.
 
 With `--base-url`, the TEI is sent to that server only.
 
