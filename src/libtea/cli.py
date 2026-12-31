@@ -15,6 +15,7 @@ import os
 import re
 import sys
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import timezone
 from inspect import signature as _signature
@@ -36,6 +37,7 @@ from libtea.models import (
     ArtifactFormat,
     Checksum,
     ChecksumAlgorithm,
+    ComponentRef,
     ComponentReleaseWithCollection,
     DiscoveryInfo,
     ProductRelease,
@@ -53,7 +55,7 @@ def _plain(message: str) -> str:
 
 
 def _stderr(message: str) -> None:
-    print(_plain(message), file=sys.stderr)
+    print(_plain(message) + "\n", end="", file=sys.stderr)  # in one write: inspect calls this from several threads
 
 
 def _plain_log(record: logging.LogRecord) -> bool:
@@ -1372,6 +1374,27 @@ def download(
         _error(f"I/O error: {exc}")
 
 
+def _inspect_component(client: TeaClient, comp_ref: ComponentRef) -> dict[str, Any]:
+    """Fetch the component release that ``comp_ref`` pins, or else the component with its latest release."""
+    if comp_ref.release:
+        return client.get_component_release(comp_ref.release).model_dump(mode="json", by_alias=True)
+    # Unpinned component: resolve latest release like rearm does
+    comp_data = client.get_component(comp_ref.uuid).model_dump(mode="json", by_alias=True)
+    try:
+        releases = client.get_component_releases(comp_ref.uuid)
+        if releases:
+            # TEA 1.0.0 lists releases oldest first; pick by createdDate, not position.
+            # TEA dates are in UTC, also when a server leaves that out.
+            latest = max(releases, key=lambda r: r.created_date.replace(tzinfo=r.created_date.tzinfo or timezone.utc))
+            cr = client.get_component_release(latest.uuid)
+            comp_data["resolvedRelease"] = cr.model_dump(mode="json", by_alias=True)
+            comp_data["resolvedNote"] = "latest release (not pinned)"
+    except TeaError as exc:
+        logger.debug("Could not resolve releases for component %s: %s", comp_ref.uuid, exc)
+        _stderr(f"Warning: could not resolve releases for component {comp_ref.uuid}: {exc}")
+    return comp_data
+
+
 @app.command()
 @click.argument("tei")
 @click.option(
@@ -1404,31 +1427,8 @@ def inspect(
         result = []
         for disc in discoveries:
             pr = client.get_product_release(disc.product_release_uuid)
-            components = []
-            for comp_ref in pr.components[:max_components]:
-                if comp_ref.release:
-                    cr = client.get_component_release(comp_ref.release)
-                    components.append(cr.model_dump(mode="json", by_alias=True))
-                else:
-                    # Unpinned component — resolve latest release like rearm does
-                    comp = client.get_component(comp_ref.uuid)
-                    comp_data = comp.model_dump(mode="json", by_alias=True)
-                    try:
-                        releases = client.get_component_releases(comp_ref.uuid)
-                        if releases:
-                            # TEA 1.0.0 lists releases oldest first; pick by createdDate, not position.
-                            # TEA dates are in UTC, also when a server leaves that out.
-                            latest = max(
-                                releases,
-                                key=lambda r: r.created_date.replace(tzinfo=r.created_date.tzinfo or timezone.utc),
-                            )
-                            cr = client.get_component_release(latest.uuid)
-                            comp_data["resolvedRelease"] = cr.model_dump(mode="json", by_alias=True)
-                            comp_data["resolvedNote"] = "latest release (not pinned)"
-                    except TeaError as exc:
-                        logger.debug("Could not resolve releases for component %s: %s", comp_ref.uuid, exc)
-                        _stderr(f"Warning: could not resolve releases for component {comp_ref.uuid}: {exc}")
-                    components.append(comp_data)
+            with ThreadPoolExecutor(max_workers=5) as pool:  # as many as the bulk methods of TeaClient use
+                components = list(pool.map(lambda ref: _inspect_component(client, ref), pr.components[:max_components]))
             truncated = len(pr.components) > max_components
             entry: dict[str, Any] = {
                 "discovery": disc.model_dump(mode="json", by_alias=True),
