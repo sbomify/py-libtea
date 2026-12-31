@@ -381,7 +381,7 @@ client = TeaClient.from_well_known(
 )
 ```
 
-A server you name yourself with `TeaClient(base_url=...)` needs no option. `fetch_well_known` takes `allow_private_ips` too. Scheme validation and cloud metadata endpoint blocking are always enforced. Behind an HTTP proxy the proxy makes the connection, so only the URL is checked: a name must resolve on this machine, or `allow_private_ips=True` leaves it to the proxy. If the API base itself is a private address and its download endpoint redirects to its own host, `download_artifact_content` checks that redirect too, so it needs `allow_private_ips=True`.
+A server you name yourself with `TeaClient(base_url=...)` needs no option. `fetch_well_known` takes `allow_private_ips` too. Scheme validation and cloud metadata endpoint blocking are always enforced. Behind an HTTP proxy the proxy makes the connection, so libtea can only check the address that a name has on this machine. A name that does not resolve here is refused, or with `allow_private_ips=True` left to the proxy, which then has to block metadata addresses itself. If the API base itself is a private address and its download endpoint redirects to its own host, `download_artifact_content` checks that redirect too, so it needs `allow_private_ips=True`.
 
 ### Testing with TeaClientProtocol
 

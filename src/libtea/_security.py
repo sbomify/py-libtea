@@ -11,10 +11,12 @@ and :mod:`libtea.discovery` (the ``.well-known/tea`` host and its redirects).
 import ipaddress
 import logging
 import socket
+from contextlib import suppress
 from typing import Any
 from urllib.request import getproxies
 
 from requests.adapters import HTTPAdapter
+from requests.utils import get_environ_proxies, select_proxy
 from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
@@ -139,8 +141,9 @@ def _validate_download_url(url: str, *, allow_private_ips: bool = False) -> None
     Args:
         url: URL to validate.
         allow_private_ips: When ``True``, accept localhost and private IPs, and leave a hostname's addresses
-            to the connection. Scheme, hostname-presence, blocked-hostname (cloud metadata, k8s),
-            link-local and metadata-address validation is always enforced.
+            to the connection, or, if a proxy makes that one, accept a hostname that does not resolve here.
+            Scheme, hostname-presence, blocked-hostname (cloud metadata, k8s), link-local and metadata-address
+            validation is always enforced.
     """
     try:
         # As requests does it. Another parser can find another host in the same text, and then the wrong one is checked.
@@ -166,6 +169,9 @@ def _validate_download_url(url: str, *, allow_private_ips: bool = False) -> None
     except ValueError:  # not an IP literal
         if not allow_private_ips:
             _validate_resolved_ips(hostname)
+        elif select_proxy(parsed.url, get_environ_proxies(parsed.url)):  # so no connection of ours checks the address
+            with suppress(OSError, UnicodeError):  # maybe only the proxy resolves names
+                _resolve(hostname, allow_private_ips=True)
         return
     _check_ip(addr, "URL must not target", allow_private_ips=allow_private_ips)
 

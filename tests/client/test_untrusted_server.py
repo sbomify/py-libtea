@@ -353,6 +353,31 @@ class TestPrivateServerOnPurpose:
                 fetch_well_known("tea.example.com", scheme="http")
         assert fetch_well_known("tea.example.com", scheme="http", allow_private_ips=True).endpoints
 
+    @pytest.mark.parametrize("ip", ["169.254.169.254", "fd00:ec2::254", "168.63.129.16"])
+    def test_metadata_address_is_refused_behind_a_proxy(self, server, dns, monkeypatch, tmp_path, ip):
+        """The proxy would connect to it, and no connection of ours sees the address."""
+        dns["tea.example.com"] = [["10.0.0.5", ip]]
+        monkeypatch.setenv("http_proxy", server.url)
+        with pytest.raises(TeaDiscoveryError, match="resolves to private/internal"):
+            fetch_well_known("tea.example.com", scheme="http", allow_private_ips=True)
+        with TeaHttpClient(server.url) as client, pytest.raises(TeaValidationError, match="resolves to private"):
+            client.download_with_hashes("http://tea.example.com/file", tmp_path / "f", allow_private_ips=True)
+        assert server.requests == []
+
+    @pytest.mark.parametrize("no_proxy", ["", "tea.example.com"])
+    def test_private_server_behind_a_proxy_or_not(self, server, dns, monkeypatch, tmp_path, no_proxy):
+        """Either way the name is resolved once: by the URL check for the proxy, else by the connection."""
+        dns["tea.example.com"] = [["127.0.0.1"]]
+        monkeypatch.setenv("http_proxy", server.url)
+        monkeypatch.setenv("no_proxy", no_proxy)
+        url = f"http://tea.example.com:{server.server_port}/file"
+        server.routes[url] = server.routes["/file"]
+        with TeaHttpClient(server.url) as client:
+            client.download_with_hashes(url, tmp_path / "f", allow_private_ips=True)
+        assert (tmp_path / "f").read_bytes() == b"content"
+        assert [path for path, _ in server.requests] == ["/file" if no_proxy else url]
+        assert [call.args[0] for call in socket.getaddrinfo.call_args_list].count("tea.example.com") == 1
+
 
 class TestCredentialsAfterPlaintextDiscovery:
     """Anyone on the network path can edit a .well-known document fetched over HTTP, but not get a certificate."""
