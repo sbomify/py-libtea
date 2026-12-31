@@ -11,7 +11,7 @@ from unittest.mock import patch
 import pytest
 import responses
 
-from libtea._http import TeaHttpClient
+from libtea._http import TeaHttpClient, probe_endpoint
 from libtea.client import TeaClient
 from libtea.discovery import fetch_well_known
 from libtea.exceptions import (
@@ -471,3 +471,38 @@ def test_api_answer_cut_short_is_a_connection_error(server):
     server.routes["/thing"] = (200, {"Content-Length": "1000"}, b'{"uuid": ')
     with TeaHttpClient(server.url) as client, pytest.raises(TeaConnectionError):
         client.get_json("/thing")
+
+
+class TestMalformedServerData:
+    """It must fail as a TeaError, which is what callers catch."""
+
+    API = "https://api.example.com/v1.0.0"
+    REDIRECT = {"status": 302, "headers": {"Location": "https://[cdn/file"}}
+
+    @pytest.mark.parametrize(
+        "url, location",
+        [("https://cdn.example.com/file", "https://[cdn/file"), ("https://us[er@cdn.example.com/file", "/other")],
+    )
+    @responses.activate
+    def test_download(self, tmp_path, url, location):
+        responses.get(url.replace("[", "%5B"), status=302, headers={"Location": location})
+        with TeaClient(self.API) as client, pytest.raises(TeaValidationError, match="Invalid redirect"):
+            client.download_artifact(url, tmp_path / "f")
+
+    @responses.activate
+    def test_discovery(self):
+        responses.get("https://tea.example.com/.well-known/tea", **self.REDIRECT)
+        with pytest.raises(TeaDiscoveryError, match="Invalid redirect"):
+            fetch_well_known("tea.example.com")
+
+    @responses.activate
+    def test_probe(self):
+        responses.head(self.API, **self.REDIRECT)
+        with pytest.raises(TeaValidationError, match="Invalid redirect"):
+            probe_endpoint(self.API)
+
+    @pytest.mark.parametrize("length", ["\u00b2", "1" * 5000])
+    def test_content_length(self, server, length):
+        server.routes["/thing"] = (200, {"Content-Length": length}, b"{}")
+        with TeaHttpClient(server.url) as client:
+            assert client.get_json("/thing") == {}

@@ -11,13 +11,13 @@ import logging
 import re
 import warnings
 from dataclasses import dataclass
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 
 import requests
 from pydantic import ValidationError
 from semver import Version as _SemVer
 
-from libtea._http import _read_json, _Session
+from libtea._http import _read_json, _redirect_target, _Session
 from libtea._security import _validate_download_url
 from libtea.exceptions import (
     TeaConnectionError,
@@ -266,7 +266,7 @@ def fetch_well_known(
                         raise TeaDiscoveryError(
                             f"Discovery redirect without Location header: HTTP {response.status_code}"
                         )
-                    current_url = urljoin(current_url, location)
+                    current_url = _redirect_target(current_url, location)
                     # Validate scheme and SSRF at each hop
                     hop_parsed = urlparse(current_url)
                     if hop_parsed.scheme not in ("http", "https"):

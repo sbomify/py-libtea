@@ -16,6 +16,7 @@ import re
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import timezone
 from inspect import signature as _signature
 from pathlib import Path
 from typing import Any, NoReturn, cast
@@ -1102,7 +1103,10 @@ def _sanitize_filename(name: str) -> str:
 def _artifact_filename(fmt: ArtifactFormat, artifact: Artifact, index: int) -> str:
     """Derive a filename for a downloaded artifact format."""
     if fmt.url:
-        basename = Path(urlparse(fmt.url).path).name
+        try:
+            basename = Path(urlparse(fmt.url).path).name
+        except ValueError:  # the download decides whether it is of use
+            basename = ""
         # Only use URL basename if it looks like a real filename (has an extension).
         # Skips generic path segments like "download" or "latest".
         if basename and "." in basename:
@@ -1410,7 +1414,11 @@ def inspect(
                         releases = client.get_component_releases(comp_ref.uuid)
                         if releases:
                             # TEA 1.0.0 lists releases oldest first; pick by createdDate, not position.
-                            latest = max(releases, key=lambda r: r.created_date)
+                            # TEA dates are in UTC, also when a server leaves that out.
+                            latest = max(
+                                releases,
+                                key=lambda r: r.created_date.replace(tzinfo=r.created_date.tzinfo or timezone.utc),
+                            )
                             cr = client.get_component_release(latest.uuid)
                             comp_data["resolvedRelease"] = cr.model_dump(mode="json", by_alias=True)
                             comp_data["resolvedNote"] = "latest release (not pinned)"

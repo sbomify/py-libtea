@@ -79,9 +79,6 @@ def _read_json(response: requests.Response, limit: int) -> Any:
         TeaConnectionError: If the connection breaks while reading.
         TeaValidationError: If the body is larger than ``limit`` or not JSON.
     """
-    content_length = response.headers.get("Content-Length")
-    if content_length and content_length.isdigit() and int(content_length) > limit:
-        raise TeaValidationError(f"Response too large: {content_length} bytes (limit {limit})")
     # Read at most limit+1 bytes to detect oversized responses without
     # loading an unbounded body into memory (stream=True defers the read).
     # decode_content=True tells urllib3 to decompress gzip/deflate.
@@ -96,6 +93,18 @@ def _read_json(response: requests.Response, limit: int) -> Any:
         return json.loads(body)
     except (ValueError, UnicodeDecodeError, RecursionError) as exc:  # RecursionError: deep nesting
         raise TeaValidationError(f"Invalid JSON in response: {exc}") from exc
+
+
+def _redirect_target(url: str, location: str) -> str:
+    """Resolve the ``Location`` header of a redirect from ``url``.
+
+    Raises:
+        TeaValidationError: If it is not a URL.
+    """
+    try:
+        return urljoin(url, location)
+    except ValueError as exc:
+        raise TeaValidationError(f"Invalid redirect to {location!r}: {exc}") from exc
 
 
 class _Session(requests.Session):
@@ -222,7 +231,7 @@ def probe_endpoint(url: str, timeout: float = 5.0, *, allow_private_ips: bool = 
             raise TeaConnectionError(
                 f"Endpoint probe returned redirect without Location header: HTTP {resp.status_code}"
             )
-        resolved = urljoin(url, location)
+        resolved = _redirect_target(url, location)
         # Allow trailing-slash redirects (e.g. /path -> /path/) which are
         # normal server behaviour (Django APPEND_SLASH, Caddy, nginx).
         if resolved.rstrip("/") != url.rstrip("/"):
@@ -516,7 +525,7 @@ class TeaHttpClient:
                             location = response.headers.get("Location")
                             if not location:
                                 raise TeaRequestError(f"Redirect without Location header: HTTP {response.status_code}")
-                            next_url = urljoin(current_url, location)
+                            next_url = _redirect_target(current_url, location)
                             _validate_download_url(next_url, allow_private_ips=allow_private_ips)
                             if urlparse(current_url).scheme == "https" and urlparse(next_url).scheme == "http":
                                 raise TeaValidationError(f"Download redirect downgraded HTTPS to HTTP: {next_url}")

@@ -295,3 +295,20 @@ class TestServerTextOnTheTerminal:
         assert result.exit_code == 1
         assert result.stdout == ""
         assert "Must be a valid UUID" in result.stderr
+
+
+@responses.activate
+def test_malformed_artifact_url_does_not_stop_the_download(tmp_path):
+    add_server("sbom.json")
+    checksum = {"algType": "SHA-256", "algValue": hashlib.sha256(b"new sbom.json").hexdigest()}
+    urls = {"application/json": "https://[cdn/a.json", "application/xml": f"{SERVER}/sbom.json"}
+    formats = [{"mediaType": media_type, "url": url, "checksums": [checksum]} for media_type, url in urls.items()]
+    responses.replace(
+        responses.GET,
+        f"{SERVER}/v1.0.0/productRelease/{UUID}/collection/latest",
+        json={**V1_COLLECTION, "artifacts": [{**V1_ARTIFACT, "name": "Bad", "formats": formats}]},
+    )
+    result = runner.invoke(app, ["download", TEI, str(tmp_path)])
+    assert isinstance(result.exception, SystemExit)
+    assert "Warning: failed to download Bad.json: Invalid URL" in result.stderr
+    assert os.listdir(tmp_path) == ["sbom.json"]
