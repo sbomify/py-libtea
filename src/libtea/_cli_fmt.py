@@ -18,11 +18,12 @@ if TYPE_CHECKING:
 
 from pydantic import BaseModel
 from rich.console import Console
-from rich.markup import escape
+from rich.markup import escape as _escape_markup
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from libtea._validation import _printable
 from libtea.models import (
     CLE,
     Artifact,
@@ -48,13 +49,18 @@ _console = Console()
 # --- Helpers ---
 
 
+def escape(text: str) -> str:
+    """Make server text safe to print: without Rich markup and without control characters."""
+    return _escape_markup(_printable(text))
+
+
 def _opt(value: object) -> str:
     """Return ``"-"`` for ``None``, otherwise ``str(value)``."""
     return "-" if value is None else str(value)
 
 
 def _esc(value: object) -> str:
-    """Like :func:`_opt` but also escapes Rich markup for safe table rendering."""
+    """Like :func:`_opt` but also safe to print, see :func:`escape`."""
     return escape(_opt(value))
 
 
@@ -85,7 +91,8 @@ def _pagination_header(
     if data.total_results is None:  # TEA 1.x: no totals, only a continuation token
         console.print(Text(f"{len(data.results)} result(s)", style="dim"))
         if data.has_next:
-            console.print(Text(f"More results: --page-token {shlex.quote(data.next_page_token or '')}", style="dim"))
+            token = shlex.quote(_printable(data.next_page_token or ""))
+            console.print(Text(f"More results: --page-token {token}", style="dim"))
     elif not data.results:
         console.print(Text(f"No results (total: {data.total_results})", style="dim"))
     else:

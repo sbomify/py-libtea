@@ -228,3 +228,70 @@ class TestEnvironmentCredentials:
             result = runner.invoke(app, ["conformance", "--base-url", f"{SERVER}/v1.0.0"])
         assert run.call_args.kwargs["token"] == expected
         assert ("Warning" in result.stderr) == (expected is None)
+
+
+class TestServerTextOnTheTerminal:
+    """Server text must not act on the terminal, or pass for a line that tea-cli prints itself."""
+
+    # Clear the line, the same in its one-character form, and a right-to-left override.
+    HOSTILE = "\x1b[2K\x9b2K\u202e\rDownloaded"
+    SEARCH = ["search-products", "--id-type", "PURL", "--id-value", "pkg:a/b", "--base-url", f"{SERVER}/v1.0.0"]
+
+    @staticmethod
+    def assert_plain(text: str) -> None:
+        assert all(ch.isprintable() or ch in "\n\t" for ch in text), repr(text)
+
+    @responses.activate
+    def test_table(self):
+        product = {"uuid": UUID, "name": f"Name\u00a0{self.HOSTILE}", "identifiers": []}
+        page = {"hasNext": True, "nextPageToken": self.HOSTILE, "results": [product]}
+        responses.get(f"{SERVER}/v1.0.0/products", json=page)
+        result = runner.invoke(app, self.SEARCH)
+        assert result.exit_code == 0, result.output
+        assert "Name  [2K" in result.stdout
+        self.assert_plain(result.stdout)
+
+    @responses.activate
+    def test_error_and_log(self, caplog):
+        responses.get(f"{SERVER}/v1.0.0/products", status=400, body="\x1b[2K\x9b2K\r\nDownloaded sbom.json")
+        result = runner.invoke(app, [*self.SEARCH, "--verbose"])
+        assert "HTTP 400" in result.stderr
+        self.assert_plain(result.stderr)
+        assert not any(line.startswith("Downloaded") for line in result.stderr.splitlines())
+
+        add_server(endpoint=f"{SERVER}/\x9b2K")
+        runner.invoke(app, ["discover", TEI])
+        assert "/ 2K/v1.0.0" in caplog.text
+        self.assert_plain(caplog.text)
+
+    @responses.activate
+    def test_checksum_and_file_name(self, tmp_path):
+        add_server("sbom")
+        checksum = {"algType": "SHA-256", "algValue": f"{self.HOSTILE}\nDownloaded sbom.json (checksum OK)"}
+        bad = {"mediaType": "application/json", "url": f"{SERVER}/sbom", "checksums": [checksum]}
+        good = {**checksum, "algValue": hashlib.sha256(b"new sbom").hexdigest()}
+        artifact = {
+            **V1_ARTIFACT,
+            "name": f"SBOM\u3000{self.HOSTILE}",
+            "formats": [bad, {**bad, "mediaType": "a/b", "checksums": [good]}],
+        }
+        responses.replace(
+            responses.GET,
+            f"{SERVER}/v1.0.0/productRelease/{UUID}/collection/latest",
+            json={**V1_COLLECTION, "artifacts": [artifact]},
+        )
+        result = runner.invoke(app, ["download", TEI, str(tmp_path)])
+        self.assert_plain(result.stderr)
+        own_lines = [line for line in result.stderr.splitlines() if not line.startswith("  ")]
+        assert [line.split()[0] for line in own_lines] == ["Checksum", "Downloaded"]
+        assert os.listdir(tmp_path) == ["SBOM [2K 2K Downloaded"]
+
+    @responses.activate
+    def test_quiet_prints_only_uuids(self):
+        """Its output goes into other commands."""
+        found = {"productReleaseUuid": f"{UUID}\nother", "servers": [{"rootUrl": SERVER, "versions": ["1.0.0"]}]}
+        responses.get(f"{SERVER}/v1.0.0/discovery", json=[found])
+        result = runner.invoke(app, ["discover", "-q", TEI, "--base-url", f"{SERVER}/v1.0.0"])
+        assert result.exit_code == 1
+        assert result.stdout == ""
+        assert "Must be a valid UUID" in result.stderr

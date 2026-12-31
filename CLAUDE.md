@@ -76,7 +76,7 @@ conformance/         Conformance test suite (optional dependency: pytest)
 - The CLI drops `TEA_TOKEN`/`TEA_AUTH` for a server that only a TEI names (`cli._scope_env_credentials`); every command that builds a client must go through it
 - Downloads go to a temporary file beside the destination and are renamed after checksum verification (`_http._replacing`), so a failed download never touches an existing file. A file that can be written but not replaced (mounted on its own, or in a read-only folder) is overwritten by a copy, and the temporary file is kept if that breaks off
 - Every request goes through `_http._Session`, never `requests.get()` and friends: `requests` reads the whole body of a redirect even with `allow_redirects=False`, and `_Session` stops that. `_Retry` does the same for the responses urllib3 retries
-- CLI formatters in `_cli_fmt.py` escape all server-controlled strings with `rich.markup.escape()` to prevent Rich markup injection
+- CLI formatters in `_cli_fmt.py` pass all server-controlled strings through its `escape()`, which removes Rich markup and control characters. Messages that quote a server go to stderr through `cli._stderr()`
 - Conformance checks run sequentially; earlier checks populate `CheckContext` with discovered UUIDs for later checks
 - `from __future__ import annotations` is safe in conformance modules (no Pydantic models, only dataclasses)
 

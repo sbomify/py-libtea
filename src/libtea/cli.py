@@ -25,6 +25,7 @@ import click
 from click.core import ParameterSource
 from pydantic import BaseModel
 
+from libtea._validation import _printable, _validate_path_segment
 from libtea.client import DEFAULT_MAX_DOWNLOAD_BYTES, TEA_SPEC_VERSION, TeaClient
 from libtea.discovery import parse_tei
 from libtea.exceptions import TeaChecksumError, TeaDiscoveryError, TeaError
@@ -44,8 +45,24 @@ logger = logging.getLogger("libtea")
 _TEI_PREFIXES = ("tei://", "urn:tei:")
 
 
+def _plain(message: str) -> str:
+    """Make a message that may quote a server safe to print: it cannot act on the terminal or start a line of its own."""
+    return _printable(message).replace("\n", "\n  ")
+
+
+def _stderr(message: str) -> None:
+    print(_plain(message), file=sys.stderr)
+
+
+def _plain_log(record: logging.LogRecord) -> bool:
+    """Logging filter that applies :func:`_plain`: warnings reach the terminal even without --verbose."""
+    record.msg, record.args = _plain(record.getMessage()), None
+    return True
+
+
 def _configure_logging(*, verbose: bool, debug: bool) -> None:
     """Set up logging based on --verbose / --debug flags."""
+    logger.addFilter(_plain_log)
     if debug:
         logging.basicConfig(level=logging.DEBUG, format="%(levelname)s %(name)s: %(message)s", stream=sys.stderr)
         logging.getLogger("libtea").setLevel(logging.DEBUG)
@@ -428,7 +445,7 @@ def _output(data: Any, *, command: str | None = None) -> None:
 def _error(message: str) -> NoReturn:
     """Print an error message to stderr and exit with code 1."""
     try:
-        print(f"Error: {message}", file=sys.stderr)
+        _stderr(f"Error: {message}")
     except OSError:
         pass
     raise SystemExit(1)
@@ -558,8 +575,12 @@ def discover(
         ) as (_, result):
             pass
     if quiet:
-        for d in result:
-            print(d.product_release_uuid)
+        try:
+            uuids = [_validate_path_segment(d.product_release_uuid) for d in result]
+        except TeaError as exc:
+            _error(str(exc))
+        for uuid in uuids:
+            print(uuid)
     else:
         _output(result, command="discover")
 
@@ -1057,7 +1078,7 @@ def _sanitize_filename(name: str) -> str:
     stripping trailing dots/spaces, and rejecting reserved device names.
     """
     # Remove NUL and ASCII control characters (invalid in filenames on most platforms)
-    name = "".join(ch for ch in name if (32 <= ord(ch) < 127) or (ord(ch) >= 128))
+    name = _printable("".join(ch for ch in name if (32 <= ord(ch) < 127) or (ord(ch) >= 128)))
     # Replace characters invalid on Windows filesystems (includes backslash for cross-platform safety)
     name = re.sub(r'[:<>"|?*\\]', "_", name)
     # Take only the final component, stripping any directory traversal
@@ -1201,9 +1222,9 @@ def _download_from_tei(
                         print(f"Downloaded {filename}{checksum_note}", file=sys.stderr)
                     downloaded += 1
                 except TeaChecksumError as exc:
-                    print(f"Checksum FAILED for {filename}: {exc}", file=sys.stderr)
+                    _stderr(f"Checksum FAILED for {filename}: {exc}")
                 except TeaError as exc:
-                    print(f"Warning: failed to download {filename}: {exc}", file=sys.stderr)
+                    _stderr(f"Warning: failed to download {filename}: {exc}")
                 except OSError as exc:
                     print(f"Warning: I/O error downloading {filename}: {exc}", file=sys.stderr)
     if downloaded == 0:
@@ -1395,10 +1416,7 @@ def inspect(
                             comp_data["resolvedNote"] = "latest release (not pinned)"
                     except TeaError as exc:
                         logger.debug("Could not resolve releases for component %s: %s", comp_ref.uuid, exc)
-                        print(
-                            f"Warning: could not resolve releases for component {comp_ref.uuid}: {exc}",
-                            file=sys.stderr,
-                        )
+                        _stderr(f"Warning: could not resolve releases for component {comp_ref.uuid}: {exc}")
                     components.append(comp_data)
             truncated = len(pr.components) > max_components
             entry: dict[str, Any] = {
@@ -1522,7 +1540,7 @@ def conformance(
                         msg = f"{check.message}\n    {check.details}"
                     lines.append(f"  {status_label:4s}  {check.name} — {msg}")
                 lines.append(f"\nResults: {result.passed} passed, {result.failed} failed, {result.skipped} skipped")
-                text = "\n".join(lines) + "\n"
+                text = _printable("\n".join(lines)) + "\n"
                 if output_file:
                     try:
                         with open(output_file, "w", encoding="utf-8") as f:
