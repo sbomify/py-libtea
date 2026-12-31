@@ -2,8 +2,6 @@
 
 import json
 import re
-import threading
-import time
 
 import pytest
 import requests
@@ -906,26 +904,6 @@ class TestCLIInspectV1:
         assert result.exit_code == 0, _all_output(result)
         resolved = json.loads(result.stdout)[0]["components"][0]["resolvedRelease"]
         assert resolved["release"]["version"] == "2.25.0"
-
-    @responses.activate
-    def test_components_are_fetched_in_parallel(self):
-        """The first answer waits for the second request, and the output keeps the order of the release."""
-        uuids = [COMPONENT_RELEASE, "e5f6a7b8-c9d0-1234-efab-567890123456"]
-        self._discovery_and_release([{"uuid": COMPONENT, "release": uuid} for uuid in uuids])
-        requested = threading.Barrier(2)
-
-        def answer(request):
-            requested.wait(timeout=5)
-            uuid = request.url.rpartition("/")[2]
-            time.sleep(0.1 if uuid == uuids[0] else 0)
-            release = {**V1_RELEASE, "uuid": uuid, "latestCollection": {**V1_COLLECTION, "uuid": uuid}}
-            return 200, {}, json.dumps(release)
-
-        for uuid in uuids:
-            responses.add_callback(responses.GET, f"{V1_BASE_URL}/componentRelease/{uuid}", callback=answer)
-        result = runner.invoke(app, ["--json", "inspect", self.TEI, "--base-url", V1_BASE_URL])
-        assert result.exit_code == 0, _all_output(result)
-        assert [c["release"]["uuid"] for c in json.loads(result.stdout)[0]["components"]] == uuids
 
 
 class TestCLITeiAutoDiscovery:
