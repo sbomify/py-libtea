@@ -52,8 +52,9 @@ _DOWNLOAD_CHUNK_SIZE = 8192
 # What the system answers for a file that can be written but not replaced: it is mounted on its own (EBUSY), or
 # its folder takes no new file (the others).
 _NOT_REPLACEABLE = frozenset({errno.EACCES, errno.EBUSY, errno.EPERM, errno.EROFS, errno.EXDEV})
-# RFC 6750 section 3: a Bearer challenge whose error attribute (quoted or not) is invalid_token.
-_INVALID_TOKEN_CHALLENGE = re.compile(r'\bBearer\b.*\berror\s*=\s*"?invalid_token\b', re.IGNORECASE)
+# RFC 6750 section 3: a Bearer challenge whose error attribute (quoted or not) is invalid_token. For match(), and
+# atomic (?>...) up to the first Bearer: trying every other one too takes quadratic time on a header full of them.
+_INVALID_TOKEN_CHALLENGE = re.compile(r'(?>.*?\bBearer\b).*\berror\s*=\s*"?invalid_token\b', re.IGNORECASE | re.DOTALL)
 
 
 def _tea_error_type(raw: bytes) -> str | None:
@@ -396,7 +397,7 @@ class TeaHttpClient:
         sent = self._session.headers.get("authorization")
         response = self._session.get(url, params=params, timeout=self._timeout, allow_redirects=False, stream=True)
         challenge = response.headers.get("WWW-Authenticate", "")
-        if self._api_key is not None and response.status_code == 401 and _INVALID_TOKEN_CHALLENGE.search(challenge):
+        if self._api_key is not None and response.status_code == 401 and _INVALID_TOKEN_CHALLENGE.match(challenge):
             response.close()
             self._authorize(rejected=sent)
             response = self._session.get(url, params=params, timeout=self._timeout, allow_redirects=False, stream=True)

@@ -1,3 +1,4 @@
+import time
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
@@ -536,6 +537,24 @@ class TestApiKeyExchange:
         with pytest.raises(TeaAuthenticationError):
             TeaClient(V1_BASE_URL, basic_auth=("u", "p")).get_product(PRODUCT)
         assert len(responses.calls) == 2
+
+    @pytest.mark.parametrize(
+        "challenge, renewed",
+        [
+            ('Basic realm="x", bearer realm="a", Bearer error = invalid_token', True),
+            ('error="invalid_token", Bearer realm="tea"', False),
+            ("Bearer " * 30_000, False),
+        ],
+    )
+    @responses.activate
+    def test_challenge_is_read_in_linear_time(self, challenge, renewed):
+        self.issue("old", "new")
+        responses.get(self.PRODUCT_URL, status=401, headers={"WWW-Authenticate": challenge})
+        start = time.process_time()
+        with pytest.raises(TeaAuthenticationError):
+            TeaClient(V1_BASE_URL, basic_auth=("u", "p")).get_product(PRODUCT)
+        assert time.process_time() - start < 2
+        assert len(responses.calls) == (4 if renewed else 2)
 
     @responses.activate
     def test_bearer_token_401_not_retried(self):
