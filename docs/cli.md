@@ -295,7 +295,7 @@ tea-cli download TEI [DEST_DIR] [--max-download-bytes N] [--force] [-y] [-n] [-q
 
 On a TEA 1.x server, a format without a `url` is hosted by the server itself and is fetched through its download endpoint; the bearer token is sent only to the API server, never on a redirect.
 
-In TEI mode the server chooses the file names. A file that already exists in `DEST_DIR` is kept and reported as skipped, and the command exits with 1; `--force` overwrites it. A name that is a symbolic link is always skipped. In URL mode you name the file, so it is overwritten. Either way the file changes only once the download is complete and its checksums match. An artifact for which the server lists no checksum is saved and reported as not verified.
+In TEI mode the server chooses the file names. A file that already exists in `DEST_DIR` is kept and reported as skipped, and the command exits with 1; `--force` overwrites it. A name that is a symbolic link is always skipped. In URL mode you name the file, so it is overwritten. Either way the file changes only once the download is complete and its checksums match. An artifact for which the server lists no checksum is saved and reported as not verified. BLAKE3 cannot be verified: in TEI mode it is left out when the server lists another checksum too, and otherwise the download fails.
 
 **Options:**
 

@@ -26,6 +26,7 @@ import click
 from click.core import ParameterSource
 from pydantic import BaseModel
 
+from libtea._hashing import _HASH_REGISTRY
 from libtea._validation import _printable, _validate_path_segment
 from libtea.client import DEFAULT_MAX_DOWNLOAD_BYTES, TEA_SPEC_VERSION, TeaClient
 from libtea.discovery import parse_tei
@@ -1189,7 +1190,9 @@ def _download_from_tei(
                 filename = _artifact_filename(fmt, artifact, art_idx)
                 filename = _deduplicate_filename(filename, seen_filenames)
                 dest_path = dest_dir / filename
-                checksums = list(fmt.checksums)
+                # Without the ones libtea cannot compute (BLAKE3), unless there is no other: then the download fails.
+                checksums = [cs for cs in fmt.checksums if cs.algorithm_type.value in _HASH_REGISTRY]
+                checksums = checksums or list(fmt.checksums)
                 attempted += 1
                 if os.path.lexists(dest_path):
                     regular = dest_path.is_file() and not dest_path.is_symlink()

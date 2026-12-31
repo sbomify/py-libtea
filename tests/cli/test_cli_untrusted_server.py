@@ -312,3 +312,26 @@ def test_malformed_artifact_url_does_not_stop_the_download(tmp_path):
     assert isinstance(result.exception, SystemExit)
     assert "Warning: failed to download Bad.json: Invalid URL" in result.stderr
     assert os.listdir(tmp_path) == ["sbom.json"]
+
+
+@pytest.mark.parametrize(
+    "listed, saved",
+    [(["SHA-256", "BLAKE3"], True), (["BLAKE3"], False), (["wrong SHA-256", "BLAKE3"], False)],
+)
+@responses.activate
+def test_blake3_beside_a_checksum_that_can_be_verified(tmp_path, listed, saved):
+    add_server("sbom.json")
+    digest = hashlib.sha256(b"new sbom.json").hexdigest()
+    checksums = [
+        {"algType": name.removeprefix("wrong "), "algValue": digest if name == "SHA-256" else "00"} for name in listed
+    ]
+    fmt = {"mediaType": "application/json", "url": f"{SERVER}/sbom.json", "checksums": checksums}
+    responses.replace(
+        responses.GET,
+        f"{SERVER}/v1.0.0/productRelease/{UUID}/collection/latest",
+        json={**V1_COLLECTION, "artifacts": [{**V1_ARTIFACT, "formats": [fmt]}]},
+    )
+    result = runner.invoke(app, ["download", TEI, str(tmp_path)])
+    assert ("Downloaded sbom.json (checksum OK)" in result.stderr) == saved
+    assert ("Checksum FAILED" in result.stderr) != saved
+    assert os.listdir(tmp_path) == (["sbom.json"] if saved else [])
