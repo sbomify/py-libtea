@@ -3,6 +3,7 @@
 import hashlib
 import os
 import re
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -11,7 +12,9 @@ import responses
 pytest.importorskip("click", reason="click not installed (install libtea[cli])")
 
 from click.testing import CliRunner
+from rich.console import Console
 
+from libtea._cli_fmt import fmt_inspect
 from libtea.cli import _deduplicate_filename, app
 from tests.spec_data import V1_ARTIFACT, V1_COLLECTION
 
@@ -252,6 +255,33 @@ class TestServerTextOnTheTerminal:
         assert "Name  [2K" in result.stdout
         self.assert_plain(result.stdout)
 
+    @pytest.mark.parametrize(
+        "token, shown",
+        [("a b'c", "--page-token 'a b'\"'\"'c'"), ("abc\nDownloaded sbom.json", "(not printable, see --json)")],
+    )
+    @responses.activate
+    def test_page_token(self, token, shown):
+        page = {"hasNext": True, "nextPageToken": token, "results": []}
+        responses.get(f"{SERVER}/v1.0.0/products", json=page)
+        result = runner.invoke(app, self.SEARCH)
+        assert f"More results: {shown}\n" in result.stdout
+        assert "Downloaded" not in result.stdout
+
+    def test_table_title(self, capsys):
+        """A title has no border around it."""
+        release = {
+            "componentName": "x)\nDownloaded sbom.json (checksum OK",
+            "distributions": [{"distributionId": "d" * 40}],
+        }
+        artifact = {"uuid": UUID, "name": "SBOM", "type": "BOM"}
+        component = {"release": release, "latestCollection": {"artifacts": [artifact]}}
+        fmt_inspect(
+            [{"productRelease": {"uuid": UUID, "version": "1"}, "components": [component]}], console=Console(width=120)
+        )
+        lines = [line.strip() for line in capsys.readouterr().out.splitlines()]
+        assert "Distributions (x) Downloaded sbom.json (checksum OK)" in lines
+        assert "Artifacts (x) Downloaded sbom.json (checksum OK)" in lines
+
     @responses.activate
     def test_conformance_log(self, caplog):
         responses.get(re.compile(f"{SERVER}/.*"), status=400, body="\x1b[2K\nResults: 28 passed")
@@ -259,6 +289,14 @@ class TestServerTextOnTheTerminal:
         assert "\n  Results: 28 passed" in caplog.text
         assert "\nResults: 28 passed" not in caplog.text
         self.assert_plain(caplog.text)
+
+    @responses.activate
+    def test_conformance_report_without_rich(self, monkeypatch):
+        monkeypatch.setitem(sys.modules, "libtea._cli_fmt", None)
+        responses.get(re.compile(f"{SERVER}/.*"), status=400, body="bad\n  PASS  forged")
+        result = runner.invoke(app, ["conformance", "--base-url", f"{SERVER}/v1.0.0", "--product-uuid", UUID])
+        assert "PASS  forged" in result.stdout
+        assert not any(line.startswith("  PASS  forged") for line in result.stdout.splitlines())
 
     @responses.activate
     def test_error_and_log(self, caplog):

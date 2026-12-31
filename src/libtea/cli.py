@@ -1549,10 +1549,11 @@ def conformance(
                     status_label = check.status.value.upper()
                     msg = check.message
                     if verbose and check.details and check.status.value == "fail":
-                        msg = f"{check.message}\n    {check.details}"
+                        msg = f"{check.message}\n{check.details}"
+                    msg = _printable(msg).replace("\n", "\n      ")  # deeper than the line of a check
                     lines.append(f"  {status_label:4s}  {check.name} — {msg}")
                 lines.append(f"\nResults: {result.passed} passed, {result.failed} failed, {result.skipped} skipped")
-                text = _printable("\n".join(lines)) + "\n"
+                text = "\n".join(lines) + "\n"
                 if output_file:
                     try:
                         with open(output_file, "w", encoding="utf-8") as f:

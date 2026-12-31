@@ -91,8 +91,9 @@ def _pagination_header(
     if data.total_results is None:  # TEA 1.x: no totals, only a continuation token
         console.print(Text(f"{len(data.results)} result(s)", style="dim"))
         if data.has_next:
-            token = shlex.quote(_printable(data.next_page_token or ""))
-            console.print(Text(f"More results: --page-token {token}", style="dim"))
+            token = data.next_page_token or ""  # with a character replaced it would not work
+            hint = f"--page-token {shlex.quote(token)}" if token.isprintable() else "(not printable, see --json)"
+            console.print(Text(f"More results: {hint}", style="dim"))
     elif not data.results:
         console.print(Text(f"No results (total: {data.total_results})", style="dim"))
     else:
@@ -484,7 +485,8 @@ def _inspect_component_details(comp: dict[str, Any], *, console: Console) -> Non
     distributions = release.get("distributions") or []
     if distributions:
         comp_name = comp.get("name") or release.get("componentName", "Component")
-        tbl = Table(title=f"Distributions ({_esc(comp_name)})")
+        title = _esc(comp_name).replace("\n", " ")  # no border keeps a second line apart
+        tbl = Table(title=f"Distributions ({title})")
         tbl.add_column("ID")
         tbl.add_column("Description")
         tbl.add_column("URL")
@@ -512,7 +514,8 @@ def _inspect_component_details(comp: dict[str, Any], *, console: Console) -> Non
     if not artifacts:
         return
     comp_name = comp.get("name") or comp.get("release", {}).get("componentName", "Component")
-    tbl = Table(title=f"Artifacts ({escape(str(comp_name))})")
+    title = escape(str(comp_name)).replace("\n", " ")
+    tbl = Table(title=f"Artifacts ({title})")
     tbl.add_column("UUID", style="cyan", no_wrap=True)
     tbl.add_column("Name")
     tbl.add_column("Type")
