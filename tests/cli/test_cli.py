@@ -883,13 +883,14 @@ class TestCLIInspectV1:
         assert result.exit_code == 0, _all_output(result)
         assert ARTIFACT in _strip_ansi(result.output)
 
+    @pytest.mark.parametrize("created", ["2025-01-10T10:51:00Z", "2025-01-10T10:51:00"])
     @responses.activate
-    def test_unpinned_component_resolves_newest_release(self):
+    def test_unpinned_component_resolves_newest_release(self, created):
         """1.0.0 sorts component releases by ``createdDate`` ascending, so the last one is the newest."""
         newer = "e5f6a7b8-c9d0-1234-efab-567890123456"
         self._discovery_and_release([{"uuid": COMPONENT}])
         responses.get(f"{V1_BASE_URL}/component/{COMPONENT}", json={"uuid": COMPONENT, "name": "C", "identifiers": []})
-        newer_release = {**V1_RELEASE, "uuid": newer, "version": "2.25.0", "createdDate": "2025-01-10T10:51:00Z"}
+        newer_release = {**V1_RELEASE, "uuid": newer, "version": "2.25.0", "createdDate": created}
         responses.get(
             f"{V1_BASE_URL}/component/{COMPONENT}/releases",
             json={"hasNext": False, "results": [V1_RELEASE, newer_release]},

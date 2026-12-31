@@ -18,11 +18,12 @@ if TYPE_CHECKING:
 
 from pydantic import BaseModel
 from rich.console import Console
-from rich.markup import escape
+from rich.markup import escape as _escape_markup
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from libtea._validation import _printable
 from libtea.models import (
     CLE,
     Artifact,
@@ -48,13 +49,18 @@ _console = Console()
 # --- Helpers ---
 
 
+def escape(text: str) -> str:
+    """Make server text safe to print: without Rich markup and without control characters."""
+    return _escape_markup(_printable(text))
+
+
 def _opt(value: object) -> str:
     """Return ``"-"`` for ``None``, otherwise ``str(value)``."""
     return "-" if value is None else str(value)
 
 
 def _esc(value: object) -> str:
-    """Like :func:`_opt` but also escapes Rich markup for safe table rendering."""
+    """Like :func:`_opt` but also safe to print, see :func:`escape`."""
     return escape(_opt(value))
 
 
@@ -85,7 +91,9 @@ def _pagination_header(
     if data.total_results is None:  # TEA 1.x: no totals, only a continuation token
         console.print(Text(f"{len(data.results)} result(s)", style="dim"))
         if data.has_next:
-            console.print(Text(f"More results: --page-token {shlex.quote(data.next_page_token or '')}", style="dim"))
+            token = data.next_page_token or ""  # with a character replaced it would not work
+            hint = f"--page-token {shlex.quote(token)}" if token.isprintable() else "(not printable, see --json)"
+            console.print(Text(f"More results: {hint}", style="dim"))
     elif not data.results:
         console.print(Text(f"No results (total: {data.total_results})", style="dim"))
     else:
@@ -477,7 +485,8 @@ def _inspect_component_details(comp: dict[str, Any], *, console: Console) -> Non
     distributions = release.get("distributions") or []
     if distributions:
         comp_name = comp.get("name") or release.get("componentName", "Component")
-        tbl = Table(title=f"Distributions ({_esc(comp_name)})")
+        title = _esc(comp_name).replace("\n", " ")  # no border keeps a second line apart
+        tbl = Table(title=f"Distributions ({title})")
         tbl.add_column("ID")
         tbl.add_column("Description")
         tbl.add_column("URL")
@@ -505,7 +514,8 @@ def _inspect_component_details(comp: dict[str, Any], *, console: Console) -> Non
     if not artifacts:
         return
     comp_name = comp.get("name") or comp.get("release", {}).get("componentName", "Component")
-    tbl = Table(title=f"Artifacts ({escape(str(comp_name))})")
+    title = escape(str(comp_name)).replace("\n", " ")
+    tbl = Table(title=f"Artifacts ({title})")
     tbl.add_column("UUID", style="cyan", no_wrap=True)
     tbl.add_column("Name")
     tbl.add_column("Type")

@@ -11,19 +11,24 @@ for authentication.
 import functools
 import json
 import logging
+import os
 import re
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import timezone
 from inspect import signature as _signature
 from pathlib import Path
 from typing import Any, NoReturn, cast
 from urllib.parse import urlparse
 
 import click
+from click.core import ParameterSource
 from pydantic import BaseModel
 
-from libtea.client import TEA_SPEC_VERSION, TeaClient
+from libtea._hashing import _HASH_REGISTRY
+from libtea._validation import _printable, _validate_path_segment
+from libtea.client import DEFAULT_MAX_DOWNLOAD_BYTES, TEA_SPEC_VERSION, TeaClient
 from libtea.discovery import parse_tei
 from libtea.exceptions import TeaChecksumError, TeaDiscoveryError, TeaError
 from libtea.models import (
@@ -42,8 +47,25 @@ logger = logging.getLogger("libtea")
 _TEI_PREFIXES = ("tei://", "urn:tei:")
 
 
+def _plain(message: str) -> str:
+    """Make a message that may quote a server safe to print: it cannot act on the terminal or start a line of its own."""
+    return _printable(message).replace("\n", "\n  ")
+
+
+def _stderr(message: str) -> None:
+    print(_plain(message), file=sys.stderr)
+
+
+def _plain_log(record: logging.LogRecord) -> bool:
+    """Logging filter that applies :func:`_plain`: warnings reach the terminal even without --verbose."""
+    record.msg, record.args = _plain(record.getMessage()), None
+    return True
+
+
 def _configure_logging(*, verbose: bool, debug: bool) -> None:
     """Set up logging based on --verbose / --debug flags."""
+    for name in ("libtea", "libtea.conformance"):  # a filter does not see the records of a child logger
+        logging.getLogger(name).addFilter(_plain_log)
     if debug:
         logging.basicConfig(level=logging.DEBUG, format="%(levelname)s %(name)s: %(message)s", stream=sys.stderr)
         logging.getLogger("libtea").setLevel(logging.DEBUG)
@@ -111,7 +133,7 @@ def shared_options(fn):  # type: ignore[no-untyped-def]
             click.option(
                 "--allow-private-ips",
                 is_flag=True,
-                help="Allow artifact downloads from private/internal IPs (relaxes SSRF checks for downloads only)",
+                help="Allow localhost and private/internal IPs for servers found by discovery and for artifact downloads",
             ),
             click.option(
                 "--json", "output_json", is_flag=True, help="Output raw JSON instead of rich-formatted tables"
@@ -184,6 +206,34 @@ def _parse_basic_auth(auth: str | None) -> tuple[str, str] | None:
     return (user, password)
 
 
+def _scope_env_credentials(
+    token: str | None, auth: str | None, host: str | None, *, named: bool
+) -> tuple[str | None, str | None]:
+    """Drop a ``token`` or ``auth`` that comes from the environment and is not meant for ``host``.
+
+    TEA_TOKEN and TEA_AUTH apply to every command, while a TEI may come from anyone and names its own server.
+    So they go only to a server the user named (``named``: --base-url or --domain) or, when TEA_TOKEN_DOMAIN
+    is set, only to the hosts it lists. Credentials given on the command line are for this command: they stay.
+    """
+    host = (host or "").lower()
+    listed = [d.strip().lower() for d in os.environ.get("TEA_TOKEN_DOMAIN", "").split(",") if d.strip()]
+    ctx = click.get_current_context(silent=True)
+    if ctx is None or (host in listed if listed else named):
+        return token, auth
+    if listed:
+        reason = "it is not in TEA_TOKEN_DOMAIN"
+    else:
+        reason = f"only the TEI names that server. To send it, add --domain {host} or set TEA_TOKEN_DOMAIN={host}"
+    kept = []
+    for param, variable, value in (("token", "TEA_TOKEN", token), ("auth", "TEA_AUTH", auth)):
+        if value and ctx.get_parameter_source(param) is ParameterSource.ENVIRONMENT:
+            if host:  # without one there is nothing to connect to, which is reported as an error later
+                print(f"Warning: {variable} is not sent to {host}: {reason}", file=sys.stderr)
+            value = None
+        kept.append(value)
+    return kept[0], kept[1]
+
+
 def _domain_from_tei(tei: str | None) -> str | None:
     """Extract the domain component from a TEI (``tei://`` URI or legacy URN form) for auto-discovery.
 
@@ -222,12 +272,15 @@ def _build_client(
             tei = ctx.obj.get("tei_urn")
     if base_url and domain:
         _error("Cannot use both --base-url and --domain")
-    if not base_url and not domain:
+    named = bool(base_url or domain)
+    if not named:
         domain = _domain_from_tei(tei)
     if not base_url and not domain:
         _error("Must specify either --base-url or --domain (or provide a TEI to auto-discover)")
-    basic_auth = _parse_basic_auth(auth)
     try:
+        host = urlparse(base_url).hostname if base_url else domain
+        token, auth = _scope_env_credentials(token, auth, host, named=named)
+        basic_auth = _parse_basic_auth(auth)
         if base_url:
             return TeaClient(
                 base_url=base_url,
@@ -299,6 +352,7 @@ def _tei_session(
         ) as client:
             yield client, client.discover(tei)
         return
+    token, auth = _scope_env_credentials(token, auth, domain or _domain_from_tei(tei), named=bool(domain))
     try:
         client, results = TeaClient.from_tei(
             tei,
@@ -394,7 +448,7 @@ def _output(data: Any, *, command: str | None = None) -> None:
 def _error(message: str) -> NoReturn:
     """Print an error message to stderr and exit with code 1."""
     try:
-        print(f"Error: {message}", file=sys.stderr)
+        _stderr(f"Error: {message}")
     except OSError:
         pass
     raise SystemExit(1)
@@ -416,6 +470,10 @@ Environment variables:
   TEA_BASE_URL   TEA server base URL
   TEA_TOKEN      Bearer token for authentication
   TEA_AUTH       Basic auth as USER:PASSWORD (an API key on TEA 1.x)
+  TEA_TOKEN_DOMAIN
+                 Comma-separated domains that TEA_TOKEN and TEA_AUTH are for.
+                 Without it they are sent to the server of --base-url or
+                 --domain, not to one that only a TEI names.
 
 \b
 Exit codes:
@@ -520,8 +578,12 @@ def discover(
         ) as (_, result):
             pass
     if quiet:
-        for d in result:
-            print(d.product_release_uuid)
+        try:
+            uuids = [_validate_path_segment(d.product_release_uuid) for d in result]
+        except TeaError as exc:
+            _error(str(exc))
+        for uuid in uuids:
+            print(uuid)
     else:
         _output(result, command="discover")
 
@@ -1019,7 +1081,7 @@ def _sanitize_filename(name: str) -> str:
     stripping trailing dots/spaces, and rejecting reserved device names.
     """
     # Remove NUL and ASCII control characters (invalid in filenames on most platforms)
-    name = "".join(ch for ch in name if (32 <= ord(ch) < 127) or (ord(ch) >= 128))
+    name = _printable("".join(ch for ch in name if (32 <= ord(ch) < 127) or (ord(ch) >= 128)))
     # Replace characters invalid on Windows filesystems (includes backslash for cross-platform safety)
     name = re.sub(r'[:<>"|?*\\]', "_", name)
     # Take only the final component, stripping any directory traversal
@@ -1043,7 +1105,10 @@ def _sanitize_filename(name: str) -> str:
 def _artifact_filename(fmt: ArtifactFormat, artifact: Artifact, index: int) -> str:
     """Derive a filename for a downloaded artifact format."""
     if fmt.url:
-        basename = Path(urlparse(fmt.url).path).name
+        try:
+            basename = Path(urlparse(fmt.url).path).name
+        except ValueError:  # the download decides whether it is of use
+            basename = ""
         # Only use URL basename if it looks like a real filename (has an extension).
         # Skips generic path segments like "download" or "latest".
         if basename and "." in basename:
@@ -1063,9 +1128,9 @@ _COMPOUND_EXTS: tuple[str, ...] = tuple(
 
 
 def _deduplicate_filename(filename: str, seen: set[str]) -> str:
-    """Append a numeric suffix if filename already exists in seen set."""
-    if filename not in seen:
-        seen.add(filename)
+    """Append a numeric suffix if filename is already in ``seen``, which holds casefolded names."""
+    if filename.casefold() not in seen:
+        seen.add(filename.casefold())
         return filename
     # Preserve known compound extensions (e.g. ".cdx.json", ".spdx.json")
     base = filename
@@ -1085,8 +1150,8 @@ def _deduplicate_filename(filename: str, seen: set[str]) -> str:
             base, ext = filename, ""
     for counter in range(1, 10_001):
         candidate = f"{base}-{counter}{ext}" if ext else f"{base}-{counter}"
-        if candidate not in seen:
-            seen.add(candidate)
+        if candidate.casefold() not in seen:
+            seen.add(candidate.casefold())
             return candidate
     msg = f"Too many filename collisions (>10000) for '{filename}'"
     raise RuntimeError(msg)
@@ -1097,12 +1162,16 @@ def _download_from_tei(
     tei: str,
     discoveries: list[DiscoveryInfo],
     dest_dir: Path,
-    max_download_bytes: int | None,
+    max_download_bytes: int,
     *,
     quiet: bool = False,
     dry_run: bool = False,
+    force: bool = False,
 ) -> bool:
     """Download all artifacts of a discovered TEI into dest_dir.
+
+    The server chooses the file names, so an existing file is skipped unless ``force`` is set, and a symlink
+    or anything else that is not a regular file always is.
 
     Returns True if all attempted downloads succeeded, False if any failed.
     """
@@ -1122,8 +1191,16 @@ def _download_from_tei(
                 filename = _artifact_filename(fmt, artifact, art_idx)
                 filename = _deduplicate_filename(filename, seen_filenames)
                 dest_path = dest_dir / filename
-                checksums = list(fmt.checksums)
+                # Without the ones libtea cannot compute (BLAKE3), unless there is no other: then the download fails.
+                checksums = [cs for cs in fmt.checksums if cs.algorithm_type.value in _HASH_REGISTRY]
+                checksums = checksums or list(fmt.checksums)
                 attempted += 1
+                if os.path.lexists(dest_path):
+                    regular = dest_path.is_file() and not dest_path.is_symlink()
+                    if not (force and regular):
+                        hint = " (use --force to overwrite)" if regular else " and is not a regular file"
+                        print(f"Skipped {filename}: already exists{hint}", file=sys.stderr)
+                        continue
                 if dry_run:
                     if not quiet:
                         print(f"Would download: {filename} → {dest_path}", file=sys.stderr)
@@ -1147,20 +1224,22 @@ def _download_from_tei(
                             max_download_bytes=max_download_bytes,
                         )
                     if not quiet:
-                        checksum_note = " (checksum OK)" if checksums else ""
+                        checksum_note = (
+                            " (checksum OK)" if checksums else " (not verified: the server lists no checksum)"
+                        )
                         print(f"Downloaded {filename}{checksum_note}", file=sys.stderr)
                     downloaded += 1
                 except TeaChecksumError as exc:
-                    print(f"Checksum FAILED for {filename}: {exc}", file=sys.stderr)
+                    _stderr(f"Checksum FAILED for {filename}: {exc}")
                 except TeaError as exc:
-                    print(f"Warning: failed to download {filename}: {exc}", file=sys.stderr)
+                    _stderr(f"Warning: failed to download {filename}: {exc}")
                 except OSError as exc:
                     print(f"Warning: I/O error downloading {filename}: {exc}", file=sys.stderr)
     if downloaded == 0:
         if attempted == 0:
             _error("No downloadable artifact URLs found in the collection(s)")
         else:
-            _error(f"All {attempted} artifact download(s) failed")
+            _error(f"All {attempted} artifact download(s) failed or were skipped")
     return downloaded == attempted
 
 
@@ -1168,8 +1247,15 @@ def _download_from_tei(
 @click.argument("source")
 @click.argument("destination", type=click.Path(), required=False, default=None)
 @click.option("--checksum", multiple=True, help="Checksum as ALG:VALUE (repeatable, URL mode only)")
-@click.option("--max-download-bytes", type=click.IntRange(min=1), default=None, help="Maximum download size in bytes")
+@click.option(
+    "--max-download-bytes",
+    type=click.IntRange(min=1),
+    default=DEFAULT_MAX_DOWNLOAD_BYTES,
+    show_default="1 GiB",
+    help="Maximum size of each downloaded file in bytes",
+)
 @click.option("-y", "--yes", is_flag=True, help="Skip confirmation prompt for TEI download into current directory")
+@click.option("--force", is_flag=True, help="Overwrite existing files that have an artifact's name (TEI mode only)")
 @click.option("-n", "--dry-run", is_flag=True, help="Show what would be downloaded without downloading (TEI mode only)")
 @click.option("-q", "--quiet", is_flag=True, help="Suppress progress output (errors still shown)")
 @shared_options
@@ -1177,8 +1263,9 @@ def download(
     source: str,
     destination: str | None,
     checksum: tuple[str, ...],
-    max_download_bytes: int | None,
+    max_download_bytes: int,
     yes: bool,
+    force: bool,
     dry_run: bool,
     quiet: bool,
     base_url: str | None,
@@ -1199,7 +1286,8 @@ def download(
     TEI mode:   download <tei> [destination-directory]
 
     In TEI mode, if DESTINATION is omitted you will be prompted before downloading
-    into the current directory (use -y to skip the prompt).
+    into the current directory (use -y to skip the prompt). A file that already
+    exists is kept, and the command exits with 1, unless you use --force.
 
     \b
     Examples:
@@ -1220,7 +1308,8 @@ def download(
             cwd = Path.cwd()
             no_input = ctx.obj.get("no_input", False) if ctx.obj else False
             if not yes and not no_input and not dry_run:
-                click.confirm(f"Download artifacts into current directory ({cwd})?", abort=True)
+                overwriting = ", overwriting files that have the same name" if force else ""
+                click.confirm(f"Download artifacts into current directory ({cwd}){overwriting}?", abort=True)
             destination = "."
         try:
             with _tei_session(base_url, token, domain, timeout, use_http, port, auth, source, allow_private_ips) as (
@@ -1228,7 +1317,14 @@ def download(
                 discoveries,
             ):
                 all_ok = _download_from_tei(
-                    client, source, discoveries, Path(destination), max_download_bytes, quiet=quiet, dry_run=dry_run
+                    client,
+                    source,
+                    discoveries,
+                    Path(destination),
+                    max_download_bytes,
+                    quiet=quiet,
+                    dry_run=dry_run,
+                    force=force,
                 )
         except OSError as exc:
             _error(f"I/O error: {exc}")
@@ -1322,16 +1418,17 @@ def inspect(
                         releases = client.get_component_releases(comp_ref.uuid)
                         if releases:
                             # TEA 1.0.0 lists releases oldest first; pick by createdDate, not position.
-                            latest = max(releases, key=lambda r: r.created_date)
+                            # TEA dates are in UTC, also when a server leaves that out.
+                            latest = max(
+                                releases,
+                                key=lambda r: r.created_date.replace(tzinfo=r.created_date.tzinfo or timezone.utc),
+                            )
                             cr = client.get_component_release(latest.uuid)
                             comp_data["resolvedRelease"] = cr.model_dump(mode="json", by_alias=True)
                             comp_data["resolvedNote"] = "latest release (not pinned)"
                     except TeaError as exc:
                         logger.debug("Could not resolve releases for component %s: %s", comp_ref.uuid, exc)
-                        print(
-                            f"Warning: could not resolve releases for component {comp_ref.uuid}: {exc}",
-                            file=sys.stderr,
-                        )
+                        _stderr(f"Warning: could not resolve releases for component {comp_ref.uuid}: {exc}")
                     components.append(comp_data)
             truncated = len(pr.components) > max_components
             entry: dict[str, Any] = {
@@ -1415,11 +1512,12 @@ def conformance(
     verbose = verbose or ctx.obj.get("verbose", False)
     debug = debug or ctx.obj.get("debug", False)
     _configure_logging(verbose=verbose, debug=debug)
-    basic_auth = _parse_basic_auth(auth)
 
     from libtea.conformance import run_conformance
 
     try:
+        token, auth = _scope_env_credentials(token, auth, urlparse(base_url).hostname, named=True)
+        basic_auth = _parse_basic_auth(auth)
         result = run_conformance(
             base_url,
             tei=tei,
@@ -1451,7 +1549,8 @@ def conformance(
                     status_label = check.status.value.upper()
                     msg = check.message
                     if verbose and check.details and check.status.value == "fail":
-                        msg = f"{check.message}\n    {check.details}"
+                        msg = f"{check.message}\n{check.details}"
+                    msg = _printable(msg).replace("\n", "\n      ")  # deeper than the line of a check
                     lines.append(f"  {status_label:4s}  {check.name} — {msg}")
                 lines.append(f"\nResults: {result.passed} passed, {result.failed} failed, {result.skipped} skipped")
                 text = "\n".join(lines) + "\n"

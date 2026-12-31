@@ -30,7 +30,7 @@ TEA is an open standard for discovering and retrieving software transparency art
 - Download of artifact content hosted by the TEA server itself (TEA 1.x)
 - Optional TTL response caching
 - Endpoint failover with SemVer-compatible version selection, through to `/discovery` (`from_tei`)
-- SSRF protection — blocks private IPs, cloud metadata endpoints, DNS rebinding
+- SSRF protection for downloads and discovered servers: blocks private IPs, cloud metadata endpoints, DNS rebinding
 - Bearer token and API key authentication (exchanged at `/token` on TEA 1.x; HTTP basic auth on 0.4.0)
 - Bearer token isolation — tokens are never sent to artifact download hosts
 - `TeaClientProtocol` for dependency inversion and test doubles
@@ -318,7 +318,7 @@ with TeaClient("https://tea.example.com/tea/v1.0.0") as client:
 
 Supported checksum algorithms: SHA-1, SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-384, SHA3-512, BLAKE2b-256, BLAKE2b-384, BLAKE2b-512, and MD5 on 0.4.0 servers (TEA 1.0.0 dropped MD5, so a 1.x response that carries it is rejected). BLAKE3 is recognized in the model but not verifiable (Python's `hashlib` has no BLAKE3 support — a clear error is raised).
 
-`download_artifact` uses a separate unauthenticated HTTP session so the bearer token is never leaked to third-party hosts (CDNs, Maven Central, etc.). `download_artifact_content` sends the token only on its first request, to the API base, and never on a redirect. On checksum mismatch, the downloaded file is automatically deleted.
+`download_artifact` uses a separate unauthenticated HTTP session so the bearer token is never leaked to third-party hosts (CDNs, Maven Central, etc.). `download_artifact_content` sends the token only on its first request, to the API base, and never on a redirect. Both write to a temporary file next to the destination, which gets its final name only when the download is complete and its checksums match. When a download fails, a file already there is left as it was. A file that can be written but not replaced, such as one mounted into a container on its own or one in a folder without write access, is overwritten once the download is verified; if that breaks off, the error names the temporary file, which then stays. For a folder without write access the temporary file is in the system's temporary folder (`TMPDIR`). A download over 1 GiB is refused; `max_download_bytes` changes that limit, and `None` removes it.
 
 ### Common Lifecycle Enumeration (CLE)
 
@@ -350,6 +350,8 @@ client = TeaClient.from_well_known("tea.example.com", basic_auth=("key-id", "key
 client, results = TeaClient.from_tei("tei://example.com/uuid/d4d9f54a-abcf-11ee-ac79-1a52914d44b1", token="your-token")
 ```
 
+The credentials go to the endpoints that the domain lists in its `.well-known/tea`, and in `from_tei` the TEI names that domain. For a TEI from someone else, pass them only if you know the domain (`parse_tei(tei)[1]`).
+
 On a TEA 1.x server `basic_auth` is an API key. The client sends it only to `POST /token` (the `client_credentials` grant over HTTP Basic, as the TEA auth baseline requires) and presents the access token it gets as the bearer token. A token rejected with an `invalid_token` challenge is replaced, and the request retried, once. A TEA 0.4.0 server receives `basic_auth` as HTTP Basic auth on every request.
 
 ### Response caching
@@ -369,17 +371,17 @@ Only JSON API responses are cached — artifact downloads are never cached.
 
 ### Private network access
 
-By default, artifact downloads are blocked from private/internal IPs (SSRF protection). For local development:
+A TEI, a `.well-known/tea` document and an artifact all name hosts that you did not choose. By default libtea refuses such a host on localhost or a private/internal IP (SSRF protection), directly or through a redirect. It checks the address it connects to, not just an earlier DNS answer. To use a server on your own machine or network, allow it:
 
 ```python
 client = TeaClient.from_well_known(
     "trust.local",
     scheme="http",
-    allow_private_ips=True,  # allows downloads from 127.0.0.1, 10.x, etc.
+    allow_private_ips=True,  # allows localhost, 127.0.0.1, 10.x, etc.
 )
 ```
 
-Scheme validation and cloud metadata endpoint blocking are always enforced. If the API base itself is a private address and its download endpoint redirects to its own host, `download_artifact_content` checks that redirect too, so it needs `allow_private_ips=True`.
+A server you name yourself with `TeaClient(base_url=...)` needs no option. `fetch_well_known` takes `allow_private_ips` too. Scheme validation and cloud metadata endpoint blocking are always enforced. Behind an HTTP proxy the proxy makes the connection, so libtea can only check the address that a name has on this machine. A name that does not resolve here is refused, or with `allow_private_ips=True` left to the proxy, which then has to block metadata addresses itself. If the API base itself is a private address and its download endpoint redirects to its own host, `download_artifact_content` checks that redirect too, so it needs `allow_private_ips=True`.
 
 ### Testing with TeaClientProtocol
 
@@ -409,7 +411,7 @@ These flags can be placed before or after the subcommand name. They appear under
 --json             Output raw JSON instead of rich-formatted tables
 --verbose, -v      Show verbose output (libtea debug logs)
 --debug, -d        Show debug output (full HTTP firehose including urllib3)
---allow-private-ips  Allow artifact downloads from private/internal IPs
+--allow-private-ips  Allow localhost and private/internal IPs (discovery and downloads)
 --no-input         Never prompt for input (for scripts and CI)
 --no-color         Disable colored output (also respects NO_COLOR)
 --output, -o FILE  Write formatted output to a file instead of stdout
@@ -507,6 +509,7 @@ tea-cli download "https://cdn.example.com/sbom.json" ./sbom.json \
     --domain trust.sbomify.com
 
 # Download every artifact of a TEI (formats without a url are fetched from the TEA 1.x server)
+# The server names the files: existing ones are skipped unless you add --force
 tea-cli download "tei://example.com/uuid/d4d9f54a-abcf-11ee-ac79-1a52914d44b1" ./sboms/
 ```
 
@@ -540,6 +543,9 @@ tea-cli conformance --base-url https://tea.example.com/v1 --json
 | `TEA_BASE_URL` | TEA server base URL (alternative to `--base-url`) |
 | `TEA_TOKEN` | Bearer token (alternative to `--token`) |
 | `TEA_AUTH` | `USER:PASSWORD` (alternative to `--auth`): an API key exchanged at `/token` on TEA 1.x, HTTP basic auth on 0.4.0 |
+| `TEA_TOKEN_DOMAIN` | Comma-separated domains that `TEA_TOKEN` and `TEA_AUTH` are for |
+
+`TEA_TOKEN` and `TEA_AUTH` go to the server of `--base-url` or `--domain`. For a server that only a TEI names they are left out, with a warning, unless `TEA_TOKEN_DOMAIN` lists the TEI's domain. When it is set, they go to no other server. See [Authentication](docs/cli.md#authentication).
 
 ### Shell completion
 
@@ -652,6 +658,18 @@ Exception hierarchy:
 Using a bearer token or `basic_auth` over plaintext HTTP raises `ValueError` immediately — HTTPS is required for authenticated requests.
 
 ## Upgrading
+
+### From 26.11.3
+
+- A server found by discovery is now SSRF-checked like a download URL: a `.well-known/tea` host, a redirect from it or an endpoint it lists that is on localhost or a private/internal IP is refused unless you pass `allow_private_ips=True` (`tea-cli --allow-private-ips`). That option used to cover downloads only. A server given as `base_url` / `--base-url` is not checked. `fetch_well_known` has a new `allow_private_ips` argument, `False` by default. The option now accepts `localhost` as well, and no longer lets a link-local address or a known cloud metadata address through.
+- `tea-cli download TEI` no longer overwrites a file that already exists: it skips it and exits with 1. Add `--force` in scripts that download into the same folder again.
+- `tea-cli` no longer sends `TEA_TOKEN` or `TEA_AUTH` to a server that only a TEI names. Add `--domain`, or set `TEA_TOKEN_DOMAIN`. `--token` and `--auth` work as before.
+- A download replaces an existing file instead of writing into it, so the file then belongs to the user who runs the download. It needs free space for both files for a moment.
+- With `scheme="http"` (`--use-http`), credentials are not sent to a discovered endpoint on another host than the domain.
+- `download_artifact`, `download_artifact_content` and `tea-cli download` stop at 1 GiB per file by default. Set `max_download_bytes` (`--max-download-bytes`) for larger ones; in Python, `None` means no limit.
+- `from_well_known`, `from_tei` and `tea-cli` try at most 20 endpoints of a `.well-known/tea` document, the highest version first and then by priority. One that offers two versions counts twice.
+
+### From 0.5.1
 
 libtea now targets TEA 1.0.0 and still talks to 0.4.0 servers. These Python API changes can break code written against libtea 0.5.1.
 

@@ -71,6 +71,11 @@ def _validate_path_segment(value: str, name: str = "uuid") -> str:
     return str(parsed)
 
 
+def _printable(text: str) -> str:
+    """Replace every character that a terminal may act on, or cannot show, with a space; newlines and tabs stay."""
+    return "".join(ch if ch.isprintable() or ch in "\n\t" else " " for ch in text)
+
+
 _MAX_PAGE_SIZE = 10000  # TEA 0.4.0
 _MAX_PAGE_SIZE_V1 = 100  # TEA 1.0.0 ``pageSize`` maximum
 

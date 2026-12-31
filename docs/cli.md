@@ -29,7 +29,7 @@ pip install libtea[cli]
 | `--json` | Output raw JSON instead of rich-formatted tables |
 | `--verbose`, `-v` | Show verbose output (libtea debug logs on stderr, suppresses urllib3/requests noise) |
 | `--debug`, `-d` | Show full debug output (all HTTP requests, urllib3, timing) on stderr |
-| `--allow-private-ips` | Allow artifact downloads from private/internal IPs (relaxes SSRF checks for downloads only). Scheme validation and cloud metadata endpoint blocking are always enforced. |
+| `--allow-private-ips` | Allow localhost and private/internal IPs for servers found by discovery and for artifact downloads. Scheme validation and cloud metadata endpoint blocking are always enforced. A server given by `--base-url` needs no option. |
 | `--no-input` | Never prompt for input, for scripts and CI. A TEI `download` without `DEST_DIR` then saves into the current directory without asking. |
 | `--no-color` | Disable colored output. The `NO_COLOR` environment variable is also respected. |
 | `--output`, `-o` *FILE* | Write the formatted output to *FILE* instead of stdout. Not used by `download`, which writes to its destination. |
@@ -51,7 +51,7 @@ Every command accepts the following options for server selection and authenticat
 | `--timeout` *SECONDS* | Request timeout in seconds (default: 30). |
 | `--use-http` | Use HTTP instead of HTTPS for `.well-known/tea` discovery. Intended for local development only. |
 | `--port` *PORT* | Port for well-known resolution (overrides the default for the scheme). |
-| `--allow-private-ips` | Allow artifact downloads from private/internal IPs. Useful when the TEA server or its artifacts are hosted on a local network. |
+| `--allow-private-ips` | Allow localhost and private/internal IPs. Needed when a server found through `--domain` or a TEI, or its artifacts, are hosted on a local network. |
 
 ## Commands
 
@@ -281,7 +281,7 @@ Download an artifact file with optional checksum verification, or every artifact
 
 ```
 tea-cli download URL DEST [--checksum ALG:VALUE]... [--max-download-bytes N]
-tea-cli download TEI [DEST_DIR] [--max-download-bytes N] [-y] [-n] [-q]
+tea-cli download TEI [DEST_DIR] [--max-download-bytes N] [--force] [-y] [-n] [-q]
 ```
 
 **Arguments:**
@@ -295,13 +295,16 @@ tea-cli download TEI [DEST_DIR] [--max-download-bytes N] [-y] [-n] [-q]
 
 On a TEA 1.x server, a format without a `url` is hosted by the server itself and is fetched through its download endpoint; the bearer token is sent only to the API server, never on a redirect.
 
+In TEI mode the server chooses the file names. A file that already exists in `DEST_DIR` is kept and reported as skipped, and the command exits with 1; `--force` overwrites it. A name that is a symbolic link is always skipped. In URL mode you name the file, so it is overwritten. Either way the file changes only once the download is complete and its checksums match. An artifact for which the server lists no checksum is saved and reported as not verified. BLAKE3 cannot be verified: in TEI mode it is left out when the server lists another checksum too, and otherwise the download fails.
+
 **Options:**
 
 | Option | Description |
 |--------|-------------|
 | `--checksum` *ALG:VALUE* | Checksum to verify, as `ALGORITHM:HEX_VALUE` (URL mode only). Can be specified multiple times. Supported algorithms: MD5, SHA-1, SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-384, SHA3-512, BLAKE2b-256, BLAKE2b-384, BLAKE2b-512. MD5 is accepted here because you supply the hash. |
-| `--max-download-bytes` *N* | Maximum download size in bytes. The download is aborted if the response exceeds this limit. |
+| `--max-download-bytes` *N* | Maximum size of each downloaded file in bytes (default: 1073741824, which is 1 GiB). The download is aborted if the response exceeds this limit. |
 | `-y`, `--yes` | TEI mode: skip the confirmation prompt for downloading into the current directory. |
+| `--force` | TEI mode: overwrite existing files that have the name of an artifact. |
 | `-n`, `--dry-run` | TEI mode: show what would be downloaded without downloading. |
 | `-q`, `--quiet` | Suppress progress output (errors still shown). |
 
@@ -365,6 +368,7 @@ See the [conformance docs](conformance.md) for the full check reference and pyte
 | `TEA_BASE_URL` | TEA server base URL. Equivalent to `--base-url`. |
 | `TEA_TOKEN` | Bearer token. Equivalent to `--token`. Preferred over the command-line flag to avoid exposing the token in shell history. |
 | `TEA_AUTH` | Basic auth credentials as `USER:PASSWORD`: an API key on TEA 1.x. Equivalent to `--auth`. |
+| `TEA_TOKEN_DOMAIN` | Comma-separated domains that `TEA_TOKEN` and `TEA_AUTH` are for, compared with the domain of the TEI, `--domain` or the host in `--base-url`. See [Authentication](#authentication). |
 | `NO_COLOR` | Disable colored output. Equivalent to `--no-color`. |
 
 ## Authentication
@@ -373,13 +377,26 @@ See the [conformance docs](conformance.md) for the full check reference and pyte
 
 **Bearer token** (most common): Pass via `--token` or `TEA_TOKEN`. Requires HTTPS. The token is never sent to artifact download URLs (CDNs) — only to the TEA API server.
 
+**Credentials from the environment** go only to a server that you named with `--base-url`, `TEA_BASE_URL` or `--domain`. A TEI may come from anyone, so for a server that only the TEI names, `TEA_TOKEN` and `TEA_AUTH` are left out and a warning says so. To send them there, add `--domain` with the TEI's domain, or set `TEA_TOKEN_DOMAIN` once:
+
+```bash
+export TEA_TOKEN="your-bearer-token"
+export TEA_TOKEN_DOMAIN="example.com"
+tea-cli inspect "tei://example.com/uuid/d4d9f54a-abcf-11ee-ac79-1a52914d44b1"  # with the token
+tea-cli inspect "tei://vendor.example.net/uuid/d4d9f54a-abcf-11ee-ac79-1a52914d44b1"  # without it
+```
+
+When `TEA_TOKEN_DOMAIN` is set, it applies to `--base-url` and `--domain` too. `--token` and `--auth` on the command line are always sent.
+
+With `--use-http`, no credentials are sent to an endpoint on another host than the domain, because the list of endpoints arrives over plaintext HTTP.
+
 **API key / HTTP basic auth:** Pass via `--auth USER:PASSWORD` or `TEA_AUTH`. Requires HTTPS. On a TEA 1.x server the pair is an API key (`KEY-ID:SECRET`): it is sent only to `POST /token`, and the access token it yields is sent to every other endpoint. A TEA 0.4.0 server receives it as HTTP basic auth on every request.
 
 Using credentials over plaintext HTTP raises an error. Use `--use-http` only for unauthenticated local development.
 
 ## Discovery Failover
 
-A TEI given without `--base-url` (`discover`, `inspect`, `download`) is resolved at each `.well-known/tea` endpoint of its domain (or of `--domain`) in turn until one answers `/discovery`. TEA 1.0.0 endpoints are tried before 0.4.0 ones; a legacy URN TEI only goes to 0.4.0 endpoints. An unreachable endpoint, a 5xx, a 404 that is not a TEA error or an invalid body moves on to the next one. A TEA error 404 (for example `OBJECT_UNKNOWN`), 401 or 403 stops there.
+A TEI given without `--base-url` (`discover`, `inspect`, `download`) is resolved at each `.well-known/tea` endpoint of its domain (or of `--domain`) in turn until one answers `/discovery`. TEA 1.0.0 endpoints are tried before 0.4.0 ones; a legacy URN TEI only goes to 0.4.0 endpoints. An unreachable endpoint, a 5xx, a 404 that is not a TEA error or an invalid body moves on to the next one. At most 20 are tried. A TEA error 404 (for example `OBJECT_UNKNOWN`), 401 or 403 stops there.
 
 With `--base-url`, the TEI is sent to that server only.
 
@@ -448,6 +465,10 @@ tea-cli -d discover "tei://example.com/uuid/d4d9f54a-abcf-11ee-ac79-1a52914d44b1
 Local development with private IPs:
 
 ```bash
+# Discover a server on this machine
+tea-cli search-products --id-type PURL --id-value "pkg:pypi/requests" \
+    --domain localhost --use-http --port 8000 --allow-private-ips
+
 # Allow downloads from a local TEA server
 tea-cli download "http://192.168.1.100:8080/sbom.json" ./sbom.json \
     --allow-private-ips --base-url "http://192.168.1.100:8080/tea/v1.0.0"

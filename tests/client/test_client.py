@@ -774,6 +774,7 @@ class TestProbeEndpoint:
     def test_probe_404_triggers_failover(self):
         """404 means wrong path/version — probe should fail to trigger failover."""
         responses.head("https://api.example.com/v0.4.0", status=404)
+        responses.head("https://api.example.com/v0.4.0/discovery", status=404)
         with pytest.raises(TeaConnectionError, match="HTTP 404"):
             probe_endpoint("https://api.example.com/v0.4.0")
 
@@ -781,8 +782,17 @@ class TestProbeEndpoint:
     def test_probe_410_triggers_failover(self):
         """410 Gone means endpoint removed — probe should fail to trigger failover."""
         responses.head("https://api.example.com/v0.4.0", status=410)
+        responses.head("https://api.example.com/v0.4.0/discovery", status=410)
         with pytest.raises(TeaConnectionError, match="HTTP 410"):
             probe_endpoint("https://api.example.com/v0.4.0")
+
+    @pytest.mark.parametrize("status", [200, 400, 401, 405, 422])
+    @responses.activate
+    def test_probe_404_of_the_bare_base_is_ok(self, status):
+        """TEA defines no resource there, so a server may route only the resources below it."""
+        responses.head("https://api.example.com/v0.4.0", status=404)
+        responses.head("https://api.example.com/v0.4.0/discovery", status=status)
+        probe_endpoint("https://api.example.com/v0.4.0")  # should not raise
 
     @responses.activate
     def test_probe_401_is_ok(self):
