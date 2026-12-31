@@ -162,17 +162,50 @@ class TestSsrfProtection:
         with pytest.raises(TeaValidationError, match="must not target private/internal IP: 169.254.169.254"):
             _validate_download_url(url, allow_private_ips=allow_private_ips)
 
+    @pytest.mark.parametrize("allow_private_ips", [False, True])
+    @pytest.mark.parametrize(
+        "host",
+        [
+            "169.254.169.254.",
+            "169.254.169.254%2E",
+            "169.254.169.254..",
+            "168.63.129.16.",
+            "2852039166",
+            "2852039166.",
+            "0xa9fea9fe.",
+            "169.254.43518.",
+            "168.63.129.016",
+            "metadata.google.internal.",
+            "metadata.google.internal..",
+            "kubernetes.default.svc.",
+        ],
+    )
+    def test_other_spelling_of_a_blocked_host_is_refused_without_dns(self, host, allow_private_ips):
+        """A resolver may not know it, or may answer every name with an address of its own."""
+        with patch("libtea._security.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 0))]) as dns:
+            with pytest.raises(TeaValidationError, match="must not"):
+                _validate_download_url(f"http://{host}/file.xml", allow_private_ips=allow_private_ips)
+        dns.assert_not_called()
+
+    @pytest.mark.parametrize("host", ["10.0.0.5.", "127.1", "2130706433", "localhost.", "[::1]"])
+    def test_other_spelling_of_a_private_host_needs_the_option(self, host):
+        with pytest.raises(TeaValidationError, match="must not target.*--allow-private-ips"):
+            _validate_download_url(f"http://{host}/file.xml")
+        _validate_download_url(f"http://{host}/file.xml", allow_private_ips=True)
+
     @pytest.mark.parametrize(
         "url, name",
         [
+            ("https://tea.example.com./file.xml", "tea.example.com."),
             ("https://b\u00fccher.example.com/file.xml", "xn--bcher-kva.example.com"),
             ("https://user:secret@CDN.example.com:8443/file.xml", "cdn.example.com"),
             (" https://my_bucket.example.com/a file.xml", "my_bucket.example.com"),
         ],
     )
     def test_unusual_but_valid_url_is_accepted(self, url, name):
-        _validate_download_url(url)
-        socket.getaddrinfo.assert_called_once_with(name, None, type=socket.SOCK_STREAM)
+        with patch("libtea._security.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 0))]) as dns:
+            _validate_download_url(url)
+        dns.assert_called_once_with(name, None, type=socket.SOCK_STREAM)
 
     def test_allow_private_ips_still_rejects_bad_scheme(self):
         """Scheme validation is always enforced, even with allow_private_ips."""

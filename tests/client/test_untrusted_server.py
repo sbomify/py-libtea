@@ -364,6 +364,46 @@ class TestPrivateServerOnPurpose:
             client.download_with_hashes("http://tea.example.com/file", tmp_path / "f", allow_private_ips=True)
         assert server.requests == []
 
+    @pytest.mark.parametrize(
+        "host",
+        [
+            "169.254.169.254.",
+            "169.254.169.254%2E",
+            "metadata.google.internal..",
+            "2852039166.",
+            "0169.254.169.254.",
+            "169.254.169.254%20",
+            "metadata..google.internal",
+            "metadata.google%E3%80%82internal",
+            "x" * 64 + ".example.com",
+        ],
+    )
+    def test_only_a_dns_name_is_left_to_the_proxy(self, server, monkeypatch, tmp_path, host):
+        """The proxy may read these as an address or a blocked name, which this machine does not resolve."""
+        monkeypatch.setenv("http_proxy", server.url)
+        with (
+            patch("libtea._security.socket.getaddrinfo", side_effect=socket.gaierror("unknown")),
+            TeaHttpClient(server.url) as client,
+            pytest.raises(TeaValidationError),
+        ):
+            client.download_with_hashes(f"http://{host}/file", tmp_path / "f", allow_private_ips=True)
+        assert server.requests == []
+
+    @pytest.mark.parametrize("host", ["tea", "tea.corp.", "my_tea.corp", "web-1.xn--bcher-kva", "3com.4u"])
+    def test_name_that_only_the_proxy_knows(self, server, dns, monkeypatch, tmp_path, host):
+        monkeypatch.setenv("http_proxy", server.url)
+        server.routes[f"http://{host}/file"] = server.routes["/file"]
+        real = socket.getaddrinfo
+
+        def resolve(name, *args, **kwargs):
+            if name == host:
+                raise socket.gaierror("unknown")
+            return real(name, *args, **kwargs)
+
+        with patch("socket.getaddrinfo", side_effect=resolve), TeaHttpClient(server.url) as client:
+            client.download_with_hashes(f"http://{host}/file", tmp_path / "f", allow_private_ips=True)
+        assert (tmp_path / "f").read_bytes() == b"content"
+
     @pytest.mark.parametrize("no_proxy", ["", "tea.example.com"])
     def test_private_server_behind_a_proxy_or_not(self, server, dns, monkeypatch, tmp_path, no_proxy):
         """Either way the name is resolved once: by the URL check for the proxy, else by the connection."""

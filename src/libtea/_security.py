@@ -10,6 +10,7 @@ and :mod:`libtea.discovery` (the ``.well-known/tea`` host and its redirects).
 
 import ipaddress
 import logging
+import re
 import socket
 from contextlib import suppress
 from typing import Any
@@ -33,12 +34,13 @@ _BLOCKED_HOSTNAMES = frozenset(
     {
         # GCP metadata service
         "metadata.google.internal",
-        "metadata.google.internal.",
         # Kubernetes in-cluster service discovery
         "kubernetes.default.svc",
-        "kubernetes.default.svc.",
     }
 )
+
+# What DNS can hold. A last label that is a number makes it an IPv4 address, or something that is read as one.
+_DNS_NAME = re.compile(r"(?:[a-z0-9_-]{1,63}\.)*(?!(?:[0-9]+|0x[0-9a-f]*)\.?$)[a-z0-9_-]{1,63}\.?")
 
 # RFC 6598 CGNAT range — ipaddress.is_private misses this on Python 3.11+.
 _CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
@@ -61,6 +63,22 @@ _METADATA_IPS = frozenset(
 )
 
 _ALLOW_HINT = "; allow_private_ips=True (tea-cli: --allow-private-ips) permits it"
+
+
+def _parse_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Return the IP address that ``host`` spells, 2852039166 and 169.254.43518 included, or None for a name.
+
+    Raises:
+        TeaValidationError: If programs disagree on the address: 010 is 8 to some of them and 10 to others.
+    """
+    with suppress(ValueError):
+        return ipaddress.ip_address(host)
+    with suppress(OSError):
+        addr = ipaddress.IPv4Address(socket.inet_aton(host))
+        if re.search(r"\b0[0-9]", host):
+            raise TeaValidationError(f"URL must not write an IP address with leading zeros: {host!r}")
+        return addr
+    return None
 
 
 def _unwrap_ipv4(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
@@ -141,7 +159,7 @@ def _validate_download_url(url: str, *, allow_private_ips: bool = False) -> None
     Args:
         url: URL to validate.
         allow_private_ips: When ``True``, accept localhost and private IPs, and leave a hostname's addresses
-            to the connection, or, if a proxy makes that one, accept a hostname that does not resolve here.
+            to the connection, or, if a proxy makes that one, accept a DNS name that does not resolve here.
             Scheme, hostname-presence, blocked-hostname (cloud metadata, k8s), link-local and metadata-address
             validation is always enforced.
     """
@@ -159,23 +177,28 @@ def _validate_download_url(url: str, *, allow_private_ips: bool = False) -> None
 
     hostname = parsed.hostname.lower().strip("[]")
 
+    # A proxy may drop trailing dots, so they must not hide an address or a blocked name. DNS is asked with them.
+    undotted = hostname.rstrip(".")
+
     # Always enforce blocked hostnames (cloud metadata, k8s) even with allow_private_ips
-    if hostname in _BLOCKED_HOSTNAMES:
+    if undotted in _BLOCKED_HOSTNAMES:
         raise TeaValidationError(f"URL must not target internal hosts: {hostname!r}")
 
-    if hostname in _LOCAL_HOSTNAMES and not allow_private_ips:
+    if undotted in _LOCAL_HOSTNAMES and not allow_private_ips:
         raise TeaValidationError(f"URL must not target internal hosts: {hostname!r}{_ALLOW_HINT}")
 
-    try:
-        addr = ipaddress.ip_address(hostname)
-    except ValueError:  # not an IP literal
-        if not allow_private_ips:
-            _validate_resolved_ips(hostname)
-        elif select_proxy(parsed.url, get_environ_proxies(parsed.url)):  # so no connection of ours checks the address
-            with suppress(OSError, UnicodeError):  # maybe only the proxy resolves names
-                _resolve(hostname, allow_private_ips=True)
-        return
-    _check_ip(addr, "URL must not target", allow_private_ips=allow_private_ips)
+    addr = _parse_ip(undotted)
+    if addr is not None:
+        _check_ip(addr, "URL must not target", allow_private_ips=allow_private_ips)
+    elif not allow_private_ips:
+        _validate_resolved_ips(hostname)
+    elif select_proxy(parsed.url, get_environ_proxies(parsed.url)):  # so no connection of ours checks the address
+        try:
+            _resolve(hostname, allow_private_ips=True)
+        except (OSError, UnicodeError) as exc:
+            if not _DNS_NAME.fullmatch(hostname):
+                raise TeaValidationError(f"URL hostname {hostname!r} is neither an IP address nor a DNS name") from exc
+            # else maybe only the proxy resolves names
 
 
 def _checked_pools(allow_private_ips: bool) -> dict[str, type[HTTPConnectionPool]]:
