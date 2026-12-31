@@ -134,7 +134,7 @@ class TeaClientProtocol(Protocol):
         dest: Path,
         *,
         verify_checksums: list[Checksum] | None = None,
-        max_download_bytes: int | None = None,
+        max_download_bytes: int | None = ...,
     ) -> Path: ...
 
     def download_artifact_content(
@@ -145,7 +145,7 @@ class TeaClientProtocol(Protocol):
         media_type: str,
         version: int | None = None,
         verify_checksums: list[Checksum] | None = None,
-        max_download_bytes: int | None = None,
+        max_download_bytes: int | None = ...,
     ) -> Path: ...
 
     # --- Pagination iterators ---

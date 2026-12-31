@@ -43,7 +43,7 @@ _validation.py       Input validation helpers (path segments, page size, Pydanti
 _http.py             TeaHttpClient — low-level requests wrapper, auth (incl. the /token API key exchange),
                      streaming downloads. Also: probe_endpoint() for endpoint failover
 _constants.py        Shared constants (package version for the User-Agent)
-_security.py         SSRF protection (_validate_download_url, DNS rebinding checks, internal IP detection)
+_security.py         SSRF protection (_validate_download_url, _CheckedAdapter, internal IP detection)
 _hashing.py          Checksum hash builders (SHA-*, BLAKE2b-*, MD5)
 discovery.py         TEI parsing, .well-known/tea fetching, SemVer endpoint selection, redirect SSRF protection
 models.py            Pydantic v2 models for all TEA domain objects (frozen, camelCase aliases)
@@ -59,6 +59,7 @@ conformance/         Conformance test suite (optional dependency: pytest)
   _runner.py         Orchestrates checks, collects results into ConformanceResult
   _types.py          CheckStatus (StrEnum), CheckResult (frozen dataclass), ConformanceResult
   plugin.py          pytest plugin — --tea-base-url options, parametrized test generation
+  _suite.py          Module the plugin has pytest collect, so that the bare `pytest --tea-base-url URL` runs the checks
 ```
 
 **Key design patterns:**
@@ -66,12 +67,15 @@ conformance/         Conformance test suite (optional dependency: pytest)
 - `TeaClient` delegates all HTTP to `TeaHttpClient` — never calls `requests` directly
 - Bearer tokens are NOT sent to artifact download URLs (separate unauthenticated session prevents token leakage to CDNs)
 - Downloads follow redirects manually with SSRF validation at each hop
-- Discovery redirects are validated against internal networks (SSRF protection via `_security._validate_download_url`)
+- Every host learned from a TEI, a `.well-known/tea` document, a redirect or an artifact URL is SSRF-checked twice: `_security._validate_download_url` on the URL, and `_CheckedAdapter` on the address actually connected to. `allow_private_ips` applies to all of them. Only an API base the user configured is exempt; `_connect()` calls `TeaHttpClient.check_addresses()` for a discovered one
 - `_validation._validate()` wraps Pydantic `ValidationError` into `TeaValidationError` so all client errors are `TeaError` subclasses
 - Endpoint failover: `from_well_known()` probes candidates in priority order, skipping unreachable ones. With `version=None` it negotiates 1.0.0 first, then 0.4.0, and the candidates span both versions. `from_tei()` shares the loop (`_connect`) but uses `/discovery?tei=` as the probe: connection errors, 5xx, a non-TEA 404 or an invalid body fail over; a TEA error 404, 401 or 403 ends discovery. A 0.4.0 candidate receives a `tei://` TEI in URN form (`discovery._legacy_tei`, decided by `client.is_legacy`), or is skipped when its type has no 0.4.0 form; `discover()` itself always sends the TEI verbatim
 - `download_artifact_content()` (server-hosted artifact bytes) sends the token only on the first hop, to the API base; every redirect hop goes through the unauthenticated session with SSRF validation
 - `probe_endpoint()` lives in `_http.py` (not `client.py`) to maintain the HTTP layer boundary
 - `_raise_for_status()` reads 4xx bodies once, bounded to 4 KiB, to parse the TEA `error` value (`_tea_error_type`), and only for `application/json` responses (spec rule for recognising a TEA error); the message snippet is cut to 200 characters. This avoids memory issues on streaming responses
+- The CLI drops `TEA_TOKEN`/`TEA_AUTH` for a server that only a TEI names (`cli._scope_env_credentials`); every command that builds a client must go through it
+- Downloads go to a temporary file beside the destination and are renamed after checksum verification (`_http._replacing`), so a failed download never touches an existing file. A file that can be written but not replaced (mounted on its own, or in a read-only folder) is overwritten by a copy, and the temporary file is kept if that breaks off
+- Every request goes through `_http._Session`, never `requests.get()` and friends: `requests` reads the whole body of a redirect even with `allow_redirects=False`, and `_Session` stops that. `_Retry` does the same for the responses urllib3 retries
 - CLI formatters in `_cli_fmt.py` escape all server-controlled strings with `rich.markup.escape()` to prevent Rich markup injection
 - Conformance checks run sequentially; earlier checks populate `CheckContext` with discovered UUIDs for later checks
 - `from __future__ import annotations` is safe in conformance modules (no Pydantic models, only dataclasses)

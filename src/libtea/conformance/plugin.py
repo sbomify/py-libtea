@@ -16,6 +16,7 @@ early-import coverage gap.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -75,9 +76,18 @@ def tea_check_context(request: pytest.FixtureRequest) -> CheckContext:
     )
 
 
-def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Skip tea_conformance-marked tests when --tea-base-url is not provided."""
+@pytest.hookimpl(tryfirst=True)  # before -k and -m deselect
+def pytest_collection_modifyitems(session: pytest.Session, config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Add the checks when --tea-base-url is provided, else skip tea_conformance-marked tests.
+
+    pytest loads this module for its hooks and does not look for tests in it. The checks are not added as a
+    collection argument, because pytest drops one that lies under another, as in a virtualenv inside the project.
+    """
     if config.getoption("--tea-base-url", default=None):
+        # A test module of the repository may import test_tea_conformance: do not run the checks twice.
+        if not any("tea_check_fn" in getattr(item, "fixturenames", ()) for item in items):
+            suite = pytest.Module.from_parent(session, path=Path(__file__).with_name("_suite.py"))
+            items.extend(session.genitems(suite))
         return
     skip = pytest.mark.skip(reason="--tea-base-url not provided")
     for item in items:

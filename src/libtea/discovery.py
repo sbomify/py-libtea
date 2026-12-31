@@ -11,19 +11,26 @@ import logging
 import re
 import warnings
 from dataclasses import dataclass
-from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import requests
 from pydantic import ValidationError
 from semver import Version as _SemVer
 
-from libtea._constants import USER_AGENT
+from libtea._http import _read_json, _Session
 from libtea._security import _validate_download_url
-from libtea.exceptions import TeaDiscoveryError, TeaInsecureTransportWarning, TeaValidationError
+from libtea.exceptions import (
+    TeaConnectionError,
+    TeaDiscoveryError,
+    TeaInsecureTransportWarning,
+    TeaValidationError,
+)
 from libtea.models import TeaEndpoint, TeaWellKnown, TeiType
 
 logger = logging.getLogger("libtea")
+
+# Thousands of endpoints fit; the host serving the document is only named by a TEI.
+_MAX_WELL_KNOWN_BYTES = 1024 * 1024
 
 _VALID_TEI_TYPES = frozenset(e.value for e in TeiType)
 
@@ -193,6 +200,7 @@ def fetch_well_known(
     timeout: float = 10.0,
     scheme: str = "https",
     port: int | None = None,
+    allow_private_ips: bool = False,
 ) -> TeaWellKnown:
     """Fetch and parse the .well-known/tea discovery document from a domain.
 
@@ -202,13 +210,15 @@ def fetch_well_known(
         scheme: URL scheme, ``"https"`` (default) or ``"http"``.
         port: Optional port number. Default ports (443 for https, 80 for http)
             are omitted from the URL.
+        allow_private_ips: Accept a domain, or a redirect, on localhost or a private/internal
+            address (default False). Link-local and known cloud metadata addresses are refused either way.
 
     Returns:
         Parsed well-known document with endpoint list.
 
     Raises:
-        TeaDiscoveryError: If the domain is invalid, unreachable, or returns
-            an invalid document.
+        TeaDiscoveryError: If the domain is invalid, unreachable, on a private address
+            without ``allow_private_ips``, or returns an invalid document or one over 1 MiB.
     """
     if scheme not in ("http", "https"):
         raise TeaDiscoveryError(f"Invalid scheme: {scheme!r}. Must be 'http' or 'https'.")
@@ -230,7 +240,10 @@ def fetch_well_known(
     else:
         url = f"{scheme}://{domain}:{resolved_port}/.well-known/tea"
 
-    kwargs: dict[str, Any] = {"timeout": timeout, "allow_redirects": False, "headers": {"user-agent": USER_AGENT}}
+    try:
+        _validate_download_url(url, allow_private_ips=allow_private_ips)
+    except TeaValidationError as exc:
+        raise TeaDiscoveryError(f"Discovery for {domain} refused: {exc}") from exc
 
     logger.debug("Fetching well-known discovery document: %s", url)
     _max_discovery_redirects = 5
@@ -240,9 +253,10 @@ def fetch_well_known(
         # (automatic redirects would allow intermediate hops to internal IPs).
         response = None
         redirects = 0
+        session = _Session(allow_private_ips=allow_private_ips)
         try:
             while True:
-                response = requests.get(current_url, stream=True, **kwargs)
+                response = session.get(current_url, stream=True, timeout=timeout, allow_redirects=False)
                 if 300 <= response.status_code < 400:
                     redirects += 1
                     if redirects > _max_discovery_redirects:
@@ -264,7 +278,7 @@ def fetch_well_known(
                             "Use scheme='http' explicitly if plaintext is intended."
                         )
                     try:
-                        _validate_download_url(current_url)
+                        _validate_download_url(current_url, allow_private_ips=allow_private_ips)
                     except TeaValidationError as exc:
                         raise TeaDiscoveryError(
                             f"Discovery for {domain} redirected to a blocked or disallowed URL"
@@ -291,12 +305,15 @@ def fetch_well_known(
                 raise TeaDiscoveryError(msg)
 
             try:
-                data = response.json()
-            except (ValueError, RecursionError) as exc:  # RecursionError: deep nesting
-                raise TeaDiscoveryError(f"Invalid JSON in .well-known/tea response from {domain}") from exc
+                data = _read_json(response, _MAX_WELL_KNOWN_BYTES)
+            except (TeaConnectionError, TeaValidationError) as exc:
+                raise TeaDiscoveryError(f"Cannot read .well-known/tea from {domain}: {exc}") from exc
         finally:
             if response is not None:
                 response.close()
+            session.close()
+    except TeaValidationError as exc:  # the name resolved to a blocked address when connecting
+        raise TeaDiscoveryError(f"Discovery for {domain} refused: {exc}") from exc
     except requests.ConnectionError as exc:
         logger.warning("Discovery connection error for %s: %s", current_url, exc)
         raise TeaDiscoveryError(f"Failed to connect to {current_url}: {exc}") from exc

@@ -20,6 +20,7 @@ from semver import Version
 
 from libtea._hashing import WEAK_HASH_ALGORITHMS
 from libtea._http import TeaHttpClient, probe_endpoint
+from libtea._security import _validate_download_url
 from libtea._validation import (
     _MAX_PAGE_SIZE_V1,
     _validate,
@@ -78,6 +79,9 @@ _P = TypeVar("_P", bound=_PaginatedResponse[typing.Any])
 # ponytail: hard ceiling of 10,000 pages per pagination run (1M results at pageSize 100) so a server
 # minting endless distinct tokens cannot loop forever; make it a parameter if real catalogs get that big.
 _MAX_PAGES = 10_000
+
+#: Largest artifact download unless the caller gives another limit: the server decides how much it sends.
+DEFAULT_MAX_DOWNLOAD_BYTES = 1024**3
 
 
 def _resolve_spec_version(base_url: str, explicit: str | None) -> Version:
@@ -186,8 +190,10 @@ class TeaClient:
 
         Args:
             domain: Domain name to resolve (e.g. ``tea.example.com``).
-            token: Optional bearer token.
-            basic_auth: Optional ``(username, password)`` tuple.
+            token: Optional bearer token. It is sent to the endpoints that ``domain`` lists, on any host.
+                With ``scheme="http"`` only to those on ``domain`` itself, as anyone on the network path
+                can change that list.
+            basic_auth: Optional ``(username, password)`` tuple, sent under the same conditions as ``token``.
             timeout: Request timeout in seconds (default 30).
             version: TEA spec SemVer to match against. The default (``None``) negotiates
                 the highest of :data:`SUPPORTED_SPEC_VERSIONS` the server advertises:
@@ -198,9 +204,9 @@ class TeaClient:
             port: Optional port for ``.well-known`` resolution.
             max_retries: Retry count on 5xx (default 3).
             backoff_factor: Backoff multiplier (default 0.5).
-            allow_private_ips: Allow artifact downloads from private/internal IPs
-                (default False). Only affects artifact downloads, not discovery
-                redirect validation which always enforces SSRF protection.
+            allow_private_ips: Accept localhost and private/internal IPs (default False): for
+                ``domain`` itself, its redirects, the endpoints it lists and artifact downloads.
+                Link-local and known cloud metadata addresses are refused either way.
             cache_ttl: Optional response cache TTL in seconds.
 
         Returns:
@@ -256,7 +262,8 @@ class TeaClient:
             tei: TEI to resolve, sent verbatim to TEA 1.x endpoints.
             domain: Resolve this domain's ``.well-known/tea`` instead of the TEI's (for example a test host).
             token, basic_auth, timeout, scheme, port, max_retries, backoff_factor, allow_private_ips, cache_ttl:
-                As for :meth:`from_well_known`.
+                As for :meth:`from_well_known`. Without ``domain`` the TEI decides which server gets the
+                credentials, so pass them only for a TEI whose domain you know.
 
         Returns:
             The client of the endpoint that resolved the TEI, and its discovery results.
@@ -300,7 +307,9 @@ class TeaClient:
         cache_ttl: float | None,
     ) -> tuple[Self, list[DiscoveryInfo]]:
         """Try the ``.well-known/tea`` candidates in order: a HEAD probe, or resolving ``tei`` when given."""
-        well_known = fetch_well_known(domain, timeout=timeout, scheme=scheme, port=port)
+        well_known = fetch_well_known(
+            domain, timeout=timeout, scheme=scheme, port=port, allow_private_ips=allow_private_ips
+        )
         # Ordered (endpoint URL, advertised version) attempts: highest version first, then endpoint priority.
         # Without an explicit ``version`` every supported version contributes, so failover can cross versions.
         wanted_versions = (version,) if version is not None else SUPPORTED_SPEC_VERSIONS
@@ -341,14 +350,20 @@ class TeaClient:
                 continue
             tried.add((url, advertised))
             base_url = f"{url}/v{advertised}"
-            if scheme == "https" and urlsplit(base_url).scheme != "https":
+            if scheme == "https" and not base_url.startswith("https://"):
                 # TEA 1.0.0: a client shall reject an http base URL learned from discovery.
                 errors.append((base_url, TeaDiscoveryError("non-HTTPS endpoint learned from .well-known rejected")))
                 logger.warning("Endpoint %s is not HTTPS, trying next", base_url)
                 continue
             try:
+                host = _validate_download_url(base_url, allow_private_ips=allow_private_ips)
+                if scheme == "http" and (token or basic_auth) and host != domain.lower():
+                    # Anyone on the network path can put a host of theirs into a plaintext document.
+                    raise ValueError(
+                        f"credentials are not sent to an endpoint outside {domain} that was found over plaintext HTTP"
+                    )
                 if tei is None:
-                    probe_endpoint(base_url, timeout=min(timeout, 5.0))
+                    probe_endpoint(base_url, timeout=min(timeout, 5.0), allow_private_ips=allow_private_ips)
                 client = cls(
                     base_url=base_url,
                     token=token,
@@ -360,7 +375,9 @@ class TeaClient:
                     cache_ttl=cache_ttl,
                     spec_version=advertised,
                 )
-            except (TeaConnectionError, TeaServerError, ValueError) as exc:  # ValueError: credentials over http
+                client._http.check_addresses(allow_private_ips=allow_private_ips)
+            except (TeaConnectionError, TeaServerError, TeaValidationError, ValueError) as exc:
+                # TeaValidationError: a private address; ValueError: credentials over or after http
                 logger.warning("Endpoint %s unusable, trying next: %s", base_url, exc)
                 errors.append((base_url, exc))
                 continue
@@ -852,7 +869,7 @@ class TeaClient:
         dest: Path,
         *,
         verify_checksums: list[Checksum] | None = None,
-        max_download_bytes: int | None = None,
+        max_download_bytes: int | None = DEFAULT_MAX_DOWNLOAD_BYTES,
     ) -> Path:
         """Download an artifact file, optionally verifying checksums.
 
@@ -861,10 +878,10 @@ class TeaClient:
 
         Args:
             url: Direct download URL for the artifact.
-            dest: Local file path to write to.
-            verify_checksums: Optional list of checksums to verify after download.
-                On mismatch the downloaded file is deleted.
-            max_download_bytes: Optional maximum download size in bytes.
+            dest: Local file path to write to. An existing file is replaced, but only by a complete
+                download whose checksums match; a failed one leaves it as it was.
+            verify_checksums: Optional list of checksums to verify before the file is saved as ``dest``.
+            max_download_bytes: Maximum download size in bytes (default 1 GiB), or ``None`` for no limit.
 
         Returns:
             The destination path.
@@ -873,6 +890,8 @@ class TeaClient:
             TeaChecksumError: If checksum verification fails.
             TeaConnectionError: On network failure.
             TeaValidationError: If download exceeds max_download_bytes.
+            OSError: If ``dest`` cannot be written. If that left an existing file damaged, the message names the
+                file that holds the complete download.
         """
         return self._download(url, dest, verify_checksums, max_download_bytes)
 
@@ -884,7 +903,7 @@ class TeaClient:
         media_type: str,
         version: int | None = None,
         verify_checksums: list[Checksum] | None = None,
-        max_download_bytes: int | None = None,
+        max_download_bytes: int | None = DEFAULT_MAX_DOWNLOAD_BYTES,
     ) -> Path:
         """Download artifact content hosted by the TEA server itself (a format without ``url``).
 
@@ -896,12 +915,12 @@ class TeaClient:
 
         Args:
             uuid: Artifact UUID.
-            dest: Local file path to write to.
+            dest: Local file path to write to. An existing file is replaced, but only by a complete
+                download whose checksums match; a failed one leaves it as it was.
             media_type: Media type of the format to download.
             version: Artifact version number (starts at 1), or ``None`` for the latest.
-            verify_checksums: Optional list of checksums to verify after download.
-                On mismatch the downloaded file is deleted.
-            max_download_bytes: Optional maximum download size in bytes.
+            verify_checksums: Optional list of checksums to verify before the file is saved as ``dest``.
+            max_download_bytes: Maximum download size in bytes (default 1 GiB), or ``None`` for no limit.
 
         Returns:
             The destination path.
@@ -911,6 +930,8 @@ class TeaClient:
             TeaRequestError: If the server has no format for ``media_type`` (``NO_ACCEPTABLE_FORMAT``).
             TeaChecksumError: If checksum verification fails.
             TeaConnectionError: On network failure.
+            OSError: If ``dest`` cannot be written. If that left an existing file damaged, the message names the
+                file that holds the complete download.
         """
         if self.is_legacy:
             raise TeaValidationError("Server-hosted artifact download requires a TEA 1.x server")
@@ -941,7 +962,7 @@ class TeaClient:
                     f"Verifying with weak hash algorithm(s): {', '.join(sorted(weak))}. Prefer SHA-256 or stronger.",
                     stacklevel=3,
                 )
-        computed = self._http.download_with_hashes(
+        self._http.download_with_hashes(
             url,
             dest,
             algorithms=algorithms,
@@ -949,19 +970,15 @@ class TeaClient:
             allow_private_ips=self._allow_private_ips,
             params=params,
             authenticated=authenticated,
+            verify=lambda computed: self._verify_checksums(verify_checksums or [], computed, url),
         )
-
-        if verify_checksums:
-            self._verify_checksums(verify_checksums, computed, url, dest)
-
         return dest
 
     @staticmethod
-    def _verify_checksums(checksums: list[Checksum], computed: dict[str, str], url: str, dest: Path) -> None:
-        """Verify computed checksums against expected values, cleaning up on failure.
+    def _verify_checksums(checksums: list[Checksum], computed: dict[str, str], url: str) -> None:
+        """Verify computed checksums against expected values.
 
         Uses :func:`hmac.compare_digest` for constant-time comparison.
-        Deletes the downloaded file at ``dest`` on the first mismatch.
 
         Raises:
             TeaChecksumError: If any checksum does not match.
@@ -970,7 +987,6 @@ class TeaClient:
             alg_name = cs.algorithm_type.value
             expected = cs.algorithm_value.lower()
             if alg_name not in computed:
-                dest.unlink(missing_ok=True)
                 raise TeaChecksumError(
                     f"No computed digest for algorithm: {alg_name}",
                     algorithm=alg_name,
@@ -980,7 +996,6 @@ class TeaClient:
             actual = computed[alg_name].lower()
             # compare_digest raises TypeError on non-ASCII str; such a value cannot be a hex digest anyway.
             if not (expected.isascii() and hmac.compare_digest(actual, expected)):
-                dest.unlink(missing_ok=True)
                 logger.error(
                     "Checksum mismatch for %s: algorithm=%s expected=%s actual=%s",
                     url,

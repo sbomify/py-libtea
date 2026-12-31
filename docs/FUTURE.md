@@ -57,18 +57,6 @@ Items that depend on external factors or are deferred indefinitely. These are **
 
 ---
 
-## HTTP Layer Follow-ups
-
-**Blocked on:** Nothing — a known gap in how `requests` handles redirects.
-
-| Item | Notes |
-|------|-------|
-| Bound 3xx bodies during downloads | Even with `allow_redirects=False` and `stream=True`, `requests.Session.send` reads the whole 3xx response body (to release the connection) before libtea sees it, so `max_download_bytes` does not cap a redirect body. Fixing it needs a transport adapter (or a urllib3-level request) that skips that read. |
-
-**Action:** Address if a server is found sending large redirect bodies.
-
----
-
 ## Conformance Follow-ups
 
 **Blocked on:** Nothing — low-priority items from earlier alignment reviews.

@@ -11,6 +11,7 @@ for authentication.
 import functools
 import json
 import logging
+import os
 import re
 import sys
 from collections.abc import Iterator
@@ -21,9 +22,10 @@ from typing import Any, NoReturn, cast
 from urllib.parse import urlparse
 
 import click
+from click.core import ParameterSource
 from pydantic import BaseModel
 
-from libtea.client import TEA_SPEC_VERSION, TeaClient
+from libtea.client import DEFAULT_MAX_DOWNLOAD_BYTES, TEA_SPEC_VERSION, TeaClient
 from libtea.discovery import parse_tei
 from libtea.exceptions import TeaChecksumError, TeaDiscoveryError, TeaError
 from libtea.models import (
@@ -111,7 +113,7 @@ def shared_options(fn):  # type: ignore[no-untyped-def]
             click.option(
                 "--allow-private-ips",
                 is_flag=True,
-                help="Allow artifact downloads from private/internal IPs (relaxes SSRF checks for downloads only)",
+                help="Allow localhost and private/internal IPs for servers found by discovery and for artifact downloads",
             ),
             click.option(
                 "--json", "output_json", is_flag=True, help="Output raw JSON instead of rich-formatted tables"
@@ -184,6 +186,34 @@ def _parse_basic_auth(auth: str | None) -> tuple[str, str] | None:
     return (user, password)
 
 
+def _scope_env_credentials(
+    token: str | None, auth: str | None, host: str | None, *, named: bool
+) -> tuple[str | None, str | None]:
+    """Drop a ``token`` or ``auth`` that comes from the environment and is not meant for ``host``.
+
+    TEA_TOKEN and TEA_AUTH apply to every command, while a TEI may come from anyone and names its own server.
+    So they go only to a server the user named (``named``: --base-url or --domain) or, when TEA_TOKEN_DOMAIN
+    is set, only to the hosts it lists. Credentials given on the command line are for this command: they stay.
+    """
+    host = (host or "").lower()
+    listed = [d.strip().lower() for d in os.environ.get("TEA_TOKEN_DOMAIN", "").split(",") if d.strip()]
+    ctx = click.get_current_context(silent=True)
+    if ctx is None or (host in listed if listed else named):
+        return token, auth
+    if listed:
+        reason = "it is not in TEA_TOKEN_DOMAIN"
+    else:
+        reason = f"only the TEI names that server. To send it, add --domain {host} or set TEA_TOKEN_DOMAIN={host}"
+    kept = []
+    for param, variable, value in (("token", "TEA_TOKEN", token), ("auth", "TEA_AUTH", auth)):
+        if value and ctx.get_parameter_source(param) is ParameterSource.ENVIRONMENT:
+            if host:  # without one there is nothing to connect to, which is reported as an error later
+                print(f"Warning: {variable} is not sent to {host}: {reason}", file=sys.stderr)
+            value = None
+        kept.append(value)
+    return kept[0], kept[1]
+
+
 def _domain_from_tei(tei: str | None) -> str | None:
     """Extract the domain component from a TEI (``tei://`` URI or legacy URN form) for auto-discovery.
 
@@ -222,12 +252,15 @@ def _build_client(
             tei = ctx.obj.get("tei_urn")
     if base_url and domain:
         _error("Cannot use both --base-url and --domain")
-    if not base_url and not domain:
+    named = bool(base_url or domain)
+    if not named:
         domain = _domain_from_tei(tei)
     if not base_url and not domain:
         _error("Must specify either --base-url or --domain (or provide a TEI to auto-discover)")
-    basic_auth = _parse_basic_auth(auth)
     try:
+        host = urlparse(base_url).hostname if base_url else domain
+        token, auth = _scope_env_credentials(token, auth, host, named=named)
+        basic_auth = _parse_basic_auth(auth)
         if base_url:
             return TeaClient(
                 base_url=base_url,
@@ -299,6 +332,7 @@ def _tei_session(
         ) as client:
             yield client, client.discover(tei)
         return
+    token, auth = _scope_env_credentials(token, auth, domain or _domain_from_tei(tei), named=bool(domain))
     try:
         client, results = TeaClient.from_tei(
             tei,
@@ -416,6 +450,10 @@ Environment variables:
   TEA_BASE_URL   TEA server base URL
   TEA_TOKEN      Bearer token for authentication
   TEA_AUTH       Basic auth as USER:PASSWORD (an API key on TEA 1.x)
+  TEA_TOKEN_DOMAIN
+                 Comma-separated domains that TEA_TOKEN and TEA_AUTH are for.
+                 Without it they are sent to the server of --base-url or
+                 --domain, not to one that only a TEI names.
 
 \b
 Exit codes:
@@ -1063,9 +1101,9 @@ _COMPOUND_EXTS: tuple[str, ...] = tuple(
 
 
 def _deduplicate_filename(filename: str, seen: set[str]) -> str:
-    """Append a numeric suffix if filename already exists in seen set."""
-    if filename not in seen:
-        seen.add(filename)
+    """Append a numeric suffix if filename is already in ``seen``, which holds casefolded names."""
+    if filename.casefold() not in seen:
+        seen.add(filename.casefold())
         return filename
     # Preserve known compound extensions (e.g. ".cdx.json", ".spdx.json")
     base = filename
@@ -1085,8 +1123,8 @@ def _deduplicate_filename(filename: str, seen: set[str]) -> str:
             base, ext = filename, ""
     for counter in range(1, 10_001):
         candidate = f"{base}-{counter}{ext}" if ext else f"{base}-{counter}"
-        if candidate not in seen:
-            seen.add(candidate)
+        if candidate.casefold() not in seen:
+            seen.add(candidate.casefold())
             return candidate
     msg = f"Too many filename collisions (>10000) for '{filename}'"
     raise RuntimeError(msg)
@@ -1097,12 +1135,16 @@ def _download_from_tei(
     tei: str,
     discoveries: list[DiscoveryInfo],
     dest_dir: Path,
-    max_download_bytes: int | None,
+    max_download_bytes: int,
     *,
     quiet: bool = False,
     dry_run: bool = False,
+    force: bool = False,
 ) -> bool:
     """Download all artifacts of a discovered TEI into dest_dir.
+
+    The server chooses the file names, so an existing file is skipped unless ``force`` is set, and a symlink
+    or anything else that is not a regular file always is.
 
     Returns True if all attempted downloads succeeded, False if any failed.
     """
@@ -1124,6 +1166,12 @@ def _download_from_tei(
                 dest_path = dest_dir / filename
                 checksums = list(fmt.checksums)
                 attempted += 1
+                if os.path.lexists(dest_path):
+                    regular = dest_path.is_file() and not dest_path.is_symlink()
+                    if not (force and regular):
+                        hint = " (use --force to overwrite)" if regular else " and is not a regular file"
+                        print(f"Skipped {filename}: already exists{hint}", file=sys.stderr)
+                        continue
                 if dry_run:
                     if not quiet:
                         print(f"Would download: {filename} → {dest_path}", file=sys.stderr)
@@ -1147,7 +1195,9 @@ def _download_from_tei(
                             max_download_bytes=max_download_bytes,
                         )
                     if not quiet:
-                        checksum_note = " (checksum OK)" if checksums else ""
+                        checksum_note = (
+                            " (checksum OK)" if checksums else " (not verified: the server lists no checksum)"
+                        )
                         print(f"Downloaded {filename}{checksum_note}", file=sys.stderr)
                     downloaded += 1
                 except TeaChecksumError as exc:
@@ -1160,7 +1210,7 @@ def _download_from_tei(
         if attempted == 0:
             _error("No downloadable artifact URLs found in the collection(s)")
         else:
-            _error(f"All {attempted} artifact download(s) failed")
+            _error(f"All {attempted} artifact download(s) failed or were skipped")
     return downloaded == attempted
 
 
@@ -1168,8 +1218,15 @@ def _download_from_tei(
 @click.argument("source")
 @click.argument("destination", type=click.Path(), required=False, default=None)
 @click.option("--checksum", multiple=True, help="Checksum as ALG:VALUE (repeatable, URL mode only)")
-@click.option("--max-download-bytes", type=click.IntRange(min=1), default=None, help="Maximum download size in bytes")
+@click.option(
+    "--max-download-bytes",
+    type=click.IntRange(min=1),
+    default=DEFAULT_MAX_DOWNLOAD_BYTES,
+    show_default="1 GiB",
+    help="Maximum size of each downloaded file in bytes",
+)
 @click.option("-y", "--yes", is_flag=True, help="Skip confirmation prompt for TEI download into current directory")
+@click.option("--force", is_flag=True, help="Overwrite existing files that have an artifact's name (TEI mode only)")
 @click.option("-n", "--dry-run", is_flag=True, help="Show what would be downloaded without downloading (TEI mode only)")
 @click.option("-q", "--quiet", is_flag=True, help="Suppress progress output (errors still shown)")
 @shared_options
@@ -1177,8 +1234,9 @@ def download(
     source: str,
     destination: str | None,
     checksum: tuple[str, ...],
-    max_download_bytes: int | None,
+    max_download_bytes: int,
     yes: bool,
+    force: bool,
     dry_run: bool,
     quiet: bool,
     base_url: str | None,
@@ -1199,7 +1257,8 @@ def download(
     TEI mode:   download <tei> [destination-directory]
 
     In TEI mode, if DESTINATION is omitted you will be prompted before downloading
-    into the current directory (use -y to skip the prompt).
+    into the current directory (use -y to skip the prompt). A file that already
+    exists is kept, and the command exits with 1, unless you use --force.
 
     \b
     Examples:
@@ -1220,7 +1279,8 @@ def download(
             cwd = Path.cwd()
             no_input = ctx.obj.get("no_input", False) if ctx.obj else False
             if not yes and not no_input and not dry_run:
-                click.confirm(f"Download artifacts into current directory ({cwd})?", abort=True)
+                overwriting = ", overwriting files that have the same name" if force else ""
+                click.confirm(f"Download artifacts into current directory ({cwd}){overwriting}?", abort=True)
             destination = "."
         try:
             with _tei_session(base_url, token, domain, timeout, use_http, port, auth, source, allow_private_ips) as (
@@ -1228,7 +1288,14 @@ def download(
                 discoveries,
             ):
                 all_ok = _download_from_tei(
-                    client, source, discoveries, Path(destination), max_download_bytes, quiet=quiet, dry_run=dry_run
+                    client,
+                    source,
+                    discoveries,
+                    Path(destination),
+                    max_download_bytes,
+                    quiet=quiet,
+                    dry_run=dry_run,
+                    force=force,
                 )
         except OSError as exc:
             _error(f"I/O error: {exc}")
@@ -1415,11 +1482,12 @@ def conformance(
     verbose = verbose or ctx.obj.get("verbose", False)
     debug = debug or ctx.obj.get("debug", False)
     _configure_logging(verbose=verbose, debug=debug)
-    basic_auth = _parse_basic_auth(auth)
 
     from libtea.conformance import run_conformance
 
     try:
+        token, auth = _scope_env_credentials(token, auth, urlparse(base_url).hostname, named=True)
+        basic_auth = _parse_basic_auth(auth)
         result = run_conformance(
             base_url,
             tei=tei,
